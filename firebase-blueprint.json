@@ -1,0 +1,199 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated trader profile, billing subscription state, and legal terms acceptance.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "planTier": { "type": "string", "enum": ["free", "starter", "funded_pro", "desk"] },
+        "billingCycle": { "type": "string", "enum": ["monthly", "annual"] },
+        "subscriptionStatus": { "type": "string", "enum": ["active", "trialing", "past_due"] },
+        "acceptedTermsVersion": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "planTier", "billingCycle", "subscriptionStatus", "createdAt", "updatedAt"]
+    },
+    "TradingAccount": {
+      "title": "TradingAccount",
+      "description": "Prop firm evaluation or funded account with real-time drawdown rules and broker adapter settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "firm": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "accountType": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "broker": { "type": "string", "enum": ["Simulated", "TradovateDemo", "TradovateLive", "Rithmic", "ProjectX", "NinjaTrader", "MetaTrader5", "MetaTrader4", "cTrader", "InteractiveBrokers", "DXtrade", "TradeLocker", "MatchTrader", "TradingView", "SierraChart", "CQG", "TradeStation", "OANDA", "Alpaca", "Ironbeam", "Quantower", "MultiCharts", "CryptoExchange", "FIX44"] },
+        "startBalance": { "type": "number" },
+        "balance": { "type": "number" },
+        "equity": { "type": "number" },
+        "peakEquity": { "type": "number" },
+        "peakEodBalance": { "type": "number" },
+        "dayStartBalance": { "type": "number" },
+        "maxDrawdown": { "type": "number" },
+        "dailyLossLimit": { "type": "number" },
+        "ddType": { "type": "string", "enum": ["static", "trailing_intraday", "trailing_eod"] },
+        "lockAtStart": { "type": "boolean" },
+        "dailyBasis": { "type": "string", "enum": ["equity", "balance"] },
+        "maxContracts": { "type": "integer" },
+        "copierPolicy": { "type": "string", "enum": ["allowed", "conditional", "banned", "unknown"] },
+        "copierAck": { "type": "boolean" },
+        "newsBlackoutMin": { "type": "integer" },
+        "consistencyPct": { "type": "number" },
+        "minTradingDays": { "type": "integer" },
+        "profitTarget": { "type": "number" },
+        "verifiedOn": { "type": "string", "maxLength": 20 },
+        "multiplier": { "type": "number" },
+        "symbol": { "type": "string", "maxLength": 16 },
+        "position": { "type": "integer" },
+        "avgPrice": { "type": "number" },
+        "pointValue": { "type": "number" },
+        "safetyPct": { "type": "number" },
+        "status": { "type": "string", "enum": ["protected", "warning", "emergency", "closed", "quarantined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "accountName", "firm", "accountType", "broker", "startBalance", "balance", "equity", "peakEquity", "peakEodBalance", "dayStartBalance", "maxDrawdown", "dailyLossLimit", "ddType", "lockAtStart", "dailyBasis", "maxContracts", "copierPolicy", "status", "createdAt", "updatedAt"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable, SHA-256 hash-chained trade or correction entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seq": { "type": "integer" },
+        "kind": { "type": "string", "enum": ["trade", "correction"] },
+        "recordedAt": { "type": "number" },
+        "prevHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "hash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "accountId": { "type": "string", "maxLength": 80 },
+        "propFirm": { "type": "string", "maxLength": 64 },
+        "brokerOrderId": { "type": "string", "maxLength": 80 },
+        "symbol": { "type": "string", "maxLength": 16 },
+        "side": { "type": "string", "enum": ["long", "short"] },
+        "qty": { "type": "number" },
+        "entryTime": { "type": "string", "maxLength": 40 },
+        "exitTime": { "type": "string", "maxLength": 40 },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "pointValue": { "type": "number" },
+        "marginUsed": { "type": "number" },
+        "commission": { "type": "number" },
+        "fees": { "type": "number" },
+        "grossPnl": { "type": "number" },
+        "netPnl": { "type": "number" },
+        "result": { "type": "string", "enum": ["win", "loss", "breakeven"] },
+        "setup": { "type": "string", "maxLength": 40 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "seq", "kind", "recordedAt", "prevHash", "hash", "accountId", "symbol", "side", "qty", "netPnl", "createdAt"]
+    },
+    "PayoutRecord": {
+      "title": "PayoutRecord",
+      "description": "Prop firm challenge fee, reset expense, or payout entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "firm": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "kind": { "type": "string", "enum": ["expense", "payout"] },
+        "category": { "type": "string", "maxLength": 32 },
+        "amount": { "type": "number" },
+        "recordedDate": { "type": "string", "maxLength": 20 },
+        "note": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "firm", "kind", "category", "amount", "recordedDate", "createdAt"]
+    },
+    "ShareLink": {
+      "title": "ShareLink",
+      "description": "Consent-based, scoped, expiring, revocable investor share link.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tokenHash": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "scopes": { "type": "array" },
+        "expiresAt": { "type": "number" },
+        "revoked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "tokenHash", "label", "scopes", "expiresAt", "revoked", "createdAt", "updatedAt"]
+    },
+    "FirmRule": {
+      "title": "FirmRule",
+      "description": "Verified prop firm ruleset and rule watcher state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "firm": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "accountType": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "startBalance": { "type": "number" },
+        "maxDrawdown": { "type": "number" },
+        "dailyLossLimit": { "type": "number" },
+        "ddType": { "type": "string", "enum": ["static", "trailing_intraday", "trailing_eod"] },
+        "maxContracts": { "type": "integer" },
+        "copierPolicy": { "type": "string", "enum": ["allowed", "conditional", "banned", "unknown"] },
+        "newsBlackoutMin": { "type": "integer" },
+        "consistencyPct": { "type": "number" },
+        "minTradingDays": { "type": "integer" },
+        "profitTarget": { "type": "number" },
+        "sourceUrl": { "type": "string", "maxLength": 300 },
+        "verifiedOn": { "type": "string", "maxLength": 20 },
+        "quarantined": { "type": "boolean" },
+        "lastDiffSummary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "firm", "accountType", "startBalance", "maxDrawdown", "dailyLossLimit", "ddType", "maxContracts", "copierPolicy", "quarantined", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable protection guarantee and security audit event.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["flatten", "rule_quarantine", "rule_approve", "share_access", "broker_conformance", "legal_accept"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "latencyUs": { "type": "number" },
+        "headHash": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "category", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only trader profile and subscription plan."
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/TradingAccount" },
+      "description": "Owner-only prop firm trading accounts."
+    },
+    "/users/{userId}/ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Append-only hash-chained trade ledger."
+    },
+    "/users/{userId}/payouts/{payoutId}": {
+      "schema": { "$ref": "#/entities/PayoutRecord" },
+      "description": "Owner-only challenge fees and payouts."
+    },
+    "/users/{userId}/shareLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/ShareLink" },
+      "description": "Owner-only consent-based investor share links."
+    },
+    "/users/{userId}/firmRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/FirmRule" },
+      "description": "Owner-only verified prop firm rulesets."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only protection guarantee and audit trail."
+    }
+  }
+}

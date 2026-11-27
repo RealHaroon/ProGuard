@@ -1,0 +1,297 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation helpers
+    function isValidUserProfile(d, userId) {
+      return d.keys().hasAll(['uid', 'email', 'displayName', 'planTier', 'billingCycle', 'subscriptionStatus', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'displayName', 'planTier', 'billingCycle', 'subscriptionStatus', 'acceptedTermsVersion', 'createdAt', 'updatedAt'])
+        && d.uid is string && d.uid == userId && isValidId(d.uid)
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 200
+        && d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 120
+        && d.planTier in ['free', 'starter', 'funded_pro', 'desk']
+        && d.billingCycle in ['monthly', 'annual']
+        && d.subscriptionStatus in ['active', 'trialing', 'past_due']
+        && (!('acceptedTermsVersion' in d) || (d.acceptedTermsVersion is string && d.acceptedTermsVersion.size() <= 32))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidTradingAccount(d, userId) {
+      return d.keys().hasAll([
+          'ownerId', 'accountName', 'firm', 'accountType', 'broker',
+          'startBalance', 'balance', 'equity', 'peakEquity', 'peakEodBalance',
+          'dayStartBalance', 'maxDrawdown', 'dailyLossLimit', 'ddType',
+          'lockAtStart', 'dailyBasis', 'maxContracts', 'copierPolicy',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'accountName', 'firm', 'accountType', 'broker',
+          'startBalance', 'balance', 'equity', 'peakEquity', 'peakEodBalance',
+          'dayStartBalance', 'maxDrawdown', 'dailyLossLimit', 'ddType',
+          'lockAtStart', 'dailyBasis', 'maxContracts', 'copierPolicy',
+          'copierAck', 'newsBlackoutMin', 'consistencyPct', 'minTradingDays',
+          'profitTarget', 'verifiedOn', 'multiplier', 'symbol', 'position',
+          'avgPrice', 'pointValue', 'safetyPct', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.accountName is string && d.accountName.size() >= 1 && d.accountName.size() <= 80
+        && d.firm is string && d.firm.size() >= 1 && d.firm.size() <= 64
+        && d.accountType is string && d.accountType.size() >= 1 && d.accountType.size() <= 32
+        && d.broker in ['Simulated', 'TradovateDemo', 'TradovateLive', 'Rithmic', 'ProjectX', 'NinjaTrader', 'MetaTrader5', 'MetaTrader4', 'cTrader', 'InteractiveBrokers', 'DXtrade', 'TradeLocker', 'MatchTrader', 'TradingView', 'SierraChart', 'CQG', 'TradeStation', 'OANDA', 'Alpaca', 'Ironbeam', 'Quantower', 'MultiCharts', 'CryptoExchange', 'FIX44']
+        && d.startBalance is number && d.balance is number && d.equity is number
+        && d.peakEquity is number && d.peakEodBalance is number && d.dayStartBalance is number
+        && d.maxDrawdown is number && d.dailyLossLimit is number
+        && d.ddType in ['static', 'trailing_intraday', 'trailing_eod']
+        && d.lockAtStart is bool
+        && d.dailyBasis in ['equity', 'balance']
+        && d.maxContracts is int && d.maxContracts >= 1 && d.maxContracts <= 100
+        && d.copierPolicy in ['allowed', 'conditional', 'banned', 'unknown']
+        && (!('copierAck' in d) || d.copierAck is bool)
+        && (!('newsBlackoutMin' in d) || d.newsBlackoutMin is int)
+        && (!('consistencyPct' in d) || d.consistencyPct is number)
+        && (!('minTradingDays' in d) || d.minTradingDays is int)
+        && (!('profitTarget' in d) || d.profitTarget is number)
+        && (!('verifiedOn' in d) || (d.verifiedOn is string && d.verifiedOn.size() <= 20))
+        && (!('multiplier' in d) || d.multiplier is number)
+        && (!('symbol' in d) || (d.symbol is string && d.symbol.size() <= 16))
+        && (!('position' in d) || d.position is int)
+        && (!('avgPrice' in d) || d.avgPrice is number)
+        && (!('pointValue' in d) || d.pointValue is number)
+        && (!('safetyPct' in d) || d.safetyPct is number)
+        && d.status in ['protected', 'warning', 'emergency', 'closed', 'quarantined']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(d, userId) {
+      return d.keys().hasAll(['ownerId', 'seq', 'kind', 'recordedAt', 'prevHash', 'hash', 'accountId', 'symbol', 'side', 'qty', 'netPnl', 'createdAt'])
+        && d.keys().hasOnly([
+          'ownerId', 'seq', 'kind', 'recordedAt', 'prevHash', 'hash',
+          'accountId', 'propFirm', 'brokerOrderId', 'symbol', 'side', 'qty',
+          'entryTime', 'exitTime', 'entryPrice', 'exitPrice', 'pointValue',
+          'marginUsed', 'commission', 'fees', 'grossPnl', 'netPnl', 'result',
+          'setup', 'correctsSeq', 'reason', 'createdAt'
+        ])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.seq is int && d.seq >= 0
+        && d.kind in ['trade', 'correction']
+        && d.recordedAt is number
+        && d.prevHash is string && d.prevHash.size() == 64
+        && d.hash is string && d.hash.size() == 64
+        && d.accountId is string && d.accountId.size() >= 1 && d.accountId.size() <= 80
+        && (!('propFirm' in d) || (d.propFirm is string && d.propFirm.size() <= 64))
+        && (!('brokerOrderId' in d) || (d.brokerOrderId is string && d.brokerOrderId.size() <= 80))
+        && d.symbol is string && d.symbol.size() >= 1 && d.symbol.size() <= 16
+        && d.side in ['long', 'short']
+        && d.qty is number
+        && (!('entryTime' in d) || (d.entryTime is string && d.entryTime.size() <= 40))
+        && (!('exitTime' in d) || (d.exitTime is string && d.exitTime.size() <= 40))
+        && (!('entryPrice' in d) || d.entryPrice is number)
+        && (!('exitPrice' in d) || d.exitPrice is number)
+        && (!('pointValue' in d) || d.pointValue is number)
+        && (!('marginUsed' in d) || d.marginUsed is number)
+        && (!('commission' in d) || d.commission is number)
+        && (!('fees' in d) || d.fees is number)
+        && (!('grossPnl' in d) || d.grossPnl is number)
+        && d.netPnl is number
+        && (!('result' in d) || d.result in ['win', 'loss', 'breakeven'])
+        && (!('setup' in d) || (d.setup is string && d.setup.size() <= 40))
+        && (!('correctsSeq' in d) || d.correctsSeq is int)
+        && (!('reason' in d) || (d.reason is string && d.reason.size() <= 240))
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPayoutRecord(d, userId) {
+      return d.keys().hasAll(['ownerId', 'firm', 'kind', 'category', 'amount', 'recordedDate', 'createdAt'])
+        && d.keys().hasOnly(['ownerId', 'firm', 'kind', 'category', 'amount', 'recordedDate', 'note', 'createdAt'])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.firm is string && d.firm.size() >= 1 && d.firm.size() <= 64
+        && d.kind in ['expense', 'payout']
+        && d.category is string && d.category.size() >= 1 && d.category.size() <= 32
+        && d.amount is number && d.amount >= 0
+        && d.recordedDate is string && d.recordedDate.size() >= 8 && d.recordedDate.size() <= 20
+        && (!('note' in d) || (d.note is string && d.note.size() <= 160))
+        && d.createdAt is timestamp;
+    }
+
+    function isValidShareLink(d, userId) {
+      return d.keys().hasAll(['ownerId', 'tokenHash', 'label', 'scopes', 'expiresAt', 'revoked', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['ownerId', 'tokenHash', 'label', 'scopes', 'expiresAt', 'revoked', 'createdAt', 'updatedAt'])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.tokenHash is string && d.tokenHash.size() >= 8 && d.tokenHash.size() <= 64
+        && d.label is string && d.label.size() >= 1 && d.label.size() <= 80
+        && d.scopes is list && d.scopes.size() >= 1 && d.scopes.size() <= 5 && d.scopes[0] is string
+        && d.expiresAt is number
+        && d.revoked is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidFirmRule(d, userId) {
+      return d.keys().hasAll(['ownerId', 'firm', 'accountType', 'startBalance', 'maxDrawdown', 'dailyLossLimit', 'ddType', 'maxContracts', 'copierPolicy', 'quarantined', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly([
+          'ownerId', 'firm', 'accountType', 'startBalance', 'maxDrawdown', 'dailyLossLimit',
+          'ddType', 'maxContracts', 'copierPolicy', 'newsBlackoutMin', 'consistencyPct',
+          'minTradingDays', 'profitTarget', 'sourceUrl', 'verifiedOn', 'copierAck',
+          'quarantined', 'lastDiffSummary', 'createdAt', 'updatedAt'
+        ])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.firm is string && d.firm.size() >= 1 && d.firm.size() <= 64
+        && d.accountType is string && d.accountType.size() >= 1 && d.accountType.size() <= 32
+        && d.startBalance is number && d.maxDrawdown is number && d.dailyLossLimit is number
+        && d.ddType in ['static', 'trailing_intraday', 'trailing_eod']
+        && d.maxContracts is int && d.maxContracts >= 1 && d.maxContracts <= 100
+        && d.copierPolicy in ['allowed', 'conditional', 'banned', 'unknown']
+        && (!('newsBlackoutMin' in d) || d.newsBlackoutMin is int)
+        && (!('consistencyPct' in d) || d.consistencyPct is number)
+        && (!('minTradingDays' in d) || d.minTradingDays is int)
+        && (!('profitTarget' in d) || d.profitTarget is number)
+        && (!('sourceUrl' in d) || (d.sourceUrl is string && d.sourceUrl.size() <= 300))
+        && (!('verifiedOn' in d) || (d.verifiedOn is string && d.verifiedOn.size() <= 20))
+        && (!('copierAck' in d) || d.copierAck is bool)
+        && d.quarantined is bool
+        && (!('lastDiffSummary' in d) || (d.lastDiffSummary is string && d.lastDiffSummary.size() <= 400))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(d, userId) {
+      return d.keys().hasAll(['ownerId', 'category', 'summary', 'createdAt'])
+        && d.keys().hasOnly(['ownerId', 'category', 'summary', 'latencyUs', 'headHash', 'createdAt'])
+        && d.ownerId is string && d.ownerId == userId && isValidId(d.ownerId)
+        && d.category in ['flatten', 'rule_quarantine', 'rule_approve', 'share_access', 'broker_conformance', 'legal_accept']
+        && d.summary is string && d.summary.size() >= 1 && d.summary.size() <= 320
+        && (!('latencyUs' in d) || d.latencyUs is number)
+        && (!('headHash' in d) || (d.headHash is string && d.headHash.size() <= 64))
+        && d.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'planTier', 'billingCycle', 'subscriptionStatus', 'acceptedTermsVersion', 'updatedAt']);
+      allow delete: if false;
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId)
+          && isValidTradingAccount(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId)
+          && isValidTradingAccount(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'balance', 'equity', 'peakEquity', 'peakEodBalance', 'dayStartBalance',
+            'broker', 'multiplier', 'position', 'avgPrice', 'status', 'copierAck',
+            'verifiedOn', 'maxContracts', 'copierPolicy', 'safetyPct', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId);
+      }
+
+      match /ledger/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(entryId) && isVerifiedOwner(userId)
+          && isValidLedgerEntry(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /payouts/{payoutId} {
+        allow get: if isValidId(userId) && isValidId(payoutId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(payoutId) && isVerifiedOwner(userId)
+          && isValidPayoutRecord(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(payoutId) && isVerifiedOwner(userId);
+      }
+
+      match /shareLinks/{linkId} {
+        allow get: if isValidId(userId) && isValidId(linkId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId)
+          && isValidShareLink(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId)
+          && isValidShareLink(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId);
+      }
+
+      match /firmRules/{ruleId} {
+        allow get: if isValidId(userId) && isValidId(ruleId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(ruleId) && isVerifiedOwner(userId)
+          && isValidFirmRule(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(ruleId) && isVerifiedOwner(userId)
+          && isValidFirmRule(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'maxDrawdown', 'dailyLossLimit', 'maxContracts', 'copierPolicy',
+            'newsBlackoutMin', 'consistencyPct', 'minTradingDays', 'profitTarget',
+            'verifiedOn', 'copierAck', 'quarantined', 'lastDiffSummary', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(ruleId) && isVerifiedOwner(userId);
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(logId) && isVerifiedOwner(userId)
+          && isValidAuditLog(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

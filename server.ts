@@ -1,0 +1,3582 @@
+import express from 'express';
+import crypto from 'crypto';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+import { GoogleGenAI, Type } from '@google/genai';
+import { RithmicBrokerAdapter } from './server/rithmicAdapter.ts';
+import {
+  createBrokerAdapter,
+  ExtendedBrokerKind,
+  ProtocolAdapter,
+} from './server/brokerAdapters.ts';
+import {
+  loadDurableState,
+  PersistedCloudEnforcerEvent,
+  PersistedCommunityPost,
+  PersistedExecutiveMeeting,
+  PersistedMentorMember,
+  PersistedSupportTicket,
+  saveDurableState,
+} from './server/persistentStore.ts';
+import { generateLocalBridgeScript } from './server/localBridgeTemplate.ts';
+import {
+  AI_TEAM_ROSTER,
+  buildDeterministicHealthScan,
+  executeExecutiveMeetingTurnWithGemini,
+  executeSingleAgentWithGemini,
+  getAgentDefinition,
+  RuntimeContextSnapshot,
+} from './server/aiAgentTeam.ts';
+import { callGeminiWithRetry, extractGeminiErrorInfo, generateContentWithFallback } from './server/geminiUtils.ts';
+import { formatDateTime12h, formatTime12h } from './src/engine/timeFormat.ts';
+import { RiskTemplate } from './src/engine/riskTemplates.ts';
+import type {
+  DailySessionRitualRecord,
+  ImmutableAuditCategory,
+  ImmutableAuditEntry,
+  ImmutableAuditOutcome,
+  NewsAgentId,
+  NewsIntelligenceItem,
+} from './src/engine/types.ts';
+import {
+  askUnlimitedNewsAgentWithGemini,
+  enrichOrScanDesksWithGemini,
+  fetchLiveInstitutionalWires,
+  getNewsAgentDef,
+  NEWS_AGENT_DESK,
+} from './server/newsAgents.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+
+// ---------------------------------------------------------------------------
+// 1. Gemini AI Server Client (User-Agent: 'aistudio-build')
+// ---------------------------------------------------------------------------
+function getGeminiClient(apiVersion?: string): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 2. AES-256-GCM Vault & Security Helpers
+// ---------------------------------------------------------------------------
+const SESSION_AES_KEY = crypto.randomBytes(32);
+
+function encryptSecret(plaintext: string): { iv: string; tag: string; ciphertext: string } {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_AES_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    iv: iv.toString('hex'),
+    tag: tag.toString('hex'),
+    ciphertext: encrypted.toString('hex'),
+  };
+}
+
+function decryptSecret(payload: { iv: string; tag: string; ciphertext: string }): string {
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    SESSION_AES_KEY,
+    Buffer.from(payload.iv, 'hex')
+  );
+  decipher.setAuthTag(Buffer.from(payload.tag, 'hex'));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(payload.ciphertext, 'hex')),
+    decipher.final(),
+  ]);
+  return decrypted.toString('utf8');
+}
+
+function timingSafeMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Durable State + Immutable Audit Log + Cloud Enforcer + Multi-Broker
+// ---------------------------------------------------------------------------
+const durableState = loadDurableState();
+const AUDIT_GENESIS_HASH = '0'.repeat(64);
+
+function computeServerAuditHash(
+  payload: Omit<ImmutableAuditEntry, 'hash'>,
+  prevHash: string
+): string {
+  const canonical = JSON.stringify({
+    seq: payload.seq,
+    prevHash,
+    category: payload.category,
+    outcome: payload.outcome,
+    action: payload.action,
+    reason: payload.reason,
+    accountName: payload.accountName ?? '',
+    firm: payload.firm ?? '',
+    symbol: payload.symbol ?? '',
+    side: payload.side ?? '',
+    qty: payload.qty ?? 0,
+    estimatedSavedUsd: payload.estimatedSavedUsd ?? 0,
+    source: payload.source,
+    timestampIso: payload.timestampIso,
+  });
+  return crypto.createHash('sha256').update(`${prevHash}|${canonical}`, 'utf8').digest('hex');
+}
+
+function appendServerAuditEntry(input: {
+  category: ImmutableAuditCategory;
+  outcome: ImmutableAuditOutcome;
+  action: string;
+  reason: string;
+  accountName?: string;
+  firm?: string;
+  symbol?: string;
+  side?: 'buy' | 'sell';
+  qty?: number;
+  estimatedSavedUsd?: number;
+  latencyUs?: number;
+  source: ImmutableAuditEntry['source'];
+  timestampIso?: string;
+}): ImmutableAuditEntry {
+  const list = durableState.immutableAuditLog;
+  const prevHash = list.length > 0 ? list[list.length - 1].hash : AUDIT_GENESIS_HASH;
+  const seq = list.length;
+  const draft: Omit<ImmutableAuditEntry, 'hash'> = {
+    id: `ima-${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 6)}`,
+    seq,
+    prevHash,
+    category: input.category,
+    outcome: input.outcome,
+    action: String(input.action).slice(0, 120),
+    reason: String(input.reason).slice(0, 320),
+    ...(input.accountName ? { accountName: String(input.accountName).slice(0, 80) } : {}),
+    ...(input.firm ? { firm: String(input.firm).slice(0, 64) } : {}),
+    ...(input.symbol ? { symbol: String(input.symbol).slice(0, 16) } : {}),
+    ...(input.side ? { side: input.side } : {}),
+    ...(typeof input.qty === 'number' ? { qty: input.qty } : {}),
+    ...(typeof input.estimatedSavedUsd === 'number' && input.estimatedSavedUsd > 0
+      ? { estimatedSavedUsd: Math.round(input.estimatedSavedUsd * 100) / 100 }
+      : {}),
+    ...(typeof input.latencyUs === 'number' ? { latencyUs: Math.round(input.latencyUs * 10) / 10 } : {}),
+    source: input.source,
+    timestampIso: input.timestampIso || new Date().toISOString(),
+  };
+  const hash = computeServerAuditHash(draft, prevHash);
+  const full: ImmutableAuditEntry = { ...draft, hash };
+  list.push(full);
+  if (list.length > 1000) {
+    // Preserve chain consistency if capped, though 1000+ entries fit easily on disk; keep full chain intact
+  }
+  durableState.immutableAuditHeadHash = hash;
+  saveDurableState(durableState);
+  return full;
+}
+
+function verifyServerAuditChain(): { valid: boolean; brokenIndex: number | null; headHash: string } {
+  const list = durableState.immutableAuditLog;
+  let prev = AUDIT_GENESIS_HASH;
+  for (let i = 0; i < list.length; i += 1) {
+    const e = list[i];
+    const { hash, ...draft } = e;
+    const expected = computeServerAuditHash(draft, prev);
+    if (e.prevHash !== prev || hash !== expected || e.seq !== i) {
+      return { valid: false, brokenIndex: i, headHash: prev };
+    }
+    prev = hash;
+  }
+  return { valid: true, brokenIndex: null, headHash: prev };
+}
+
+if (durableState.immutableAuditLog.length === 0) {
+  appendServerAuditEntry({
+    category: 'session',
+    outcome: 'info',
+    action: 'Cloud Risk Infrastructure Initialized',
+    reason: 'ProGuard cloud enforcer & append-only SHA-256 discipline ledger booted on server infrastructure.',
+    source: 'cloud_enforcer',
+  });
+}
+
+interface SyncedCloudAccount {
+  id: string;
+  accountName: string;
+  firm: string;
+  broker: string;
+  symbol: string;
+  position: number;
+  avgPrice: number;
+  pointValue: number;
+  balance: number;
+  equity: number;
+  dayStartBalance: number;
+  peakEquity: number;
+  dailyLossLimit: number;
+  maxDrawdown: number;
+  safetyPct: number;
+  status: string;
+}
+
+const syncedCloudAccounts = new Map<string, SyncedCloudAccount>();
+
+type Regime = 'normal' | 'trend_up' | 'flash_drop' | 'volatile';
+
+const marketState = {
+  symbol: 'NQ',
+  price: 21000.0,
+  esPrice: 5980.0,
+  regime: 'normal' as Regime,
+  streaming: true,
+};
+
+const latencySamplesUs: number[] = [];
+function recordLatencyUs(us: number) {
+  latencySamplesUs.push(us);
+  if (latencySamplesUs.length > 500) latencySamplesUs.shift();
+}
+function getLatencyReport() {
+  if (latencySamplesUs.length === 0) {
+    return { count: 0, p50Us: 0, p99Us: 0, maxUs: 0, lastTickIso: new Date().toISOString() };
+  }
+  const sorted = [...latencySamplesUs].sort((a, b) => a - b);
+  const pick = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))];
+  return {
+    count: sorted.length,
+    p50Us: Math.round(pick(50) * 10) / 10,
+    p99Us: Math.round(pick(99) * 10) / 10,
+    maxUs: Math.round(sorted[sorted.length - 1] * 10) / 10,
+    lastTickIso: new Date().toISOString(),
+  };
+}
+
+let webhookSecret = process.env.TRADINGVIEW_WEBHOOK_SECRET || 'proguard-tv-secret';
+const watchdogState = {
+  armed: durableState.watchdogArmed,
+  graceSec: durableState.watchdogGraceSec,
+  lastHeartbeatMs: Date.now(),
+  openPositionsCount: 3,
+  autoFlattenTriggered: false,
+};
+
+interface EncryptedBrokerSession {
+  mode: ExtendedBrokerKind;
+  accountSpec: string;
+  accountId: number;
+  baseUrl: string;
+  encryptedToken: { iv: string; tag: string; ciphertext: string } | null;
+  connectedAt: string;
+  transport: string;
+  sentOrderIds: Set<string>;
+}
+
+const brokerSession: EncryptedBrokerSession = {
+  mode: 'Simulated',
+  accountSpec: 'SIM-DEMO-01',
+  accountId: 7,
+  baseUrl: '',
+  encryptedToken: null,
+  connectedAt: new Date().toISOString(),
+  transport: 'simulated',
+  sentOrderIds: new Set<string>(),
+};
+
+// Independent Per-Account Broker Session Registry (#12 true multi-account routing)
+interface AccountBrokerBinding {
+  tradingAccountId: string;
+  accountName: string;
+  mode: ExtendedBrokerKind;
+  accountSpec: string;
+  accountId: number;
+  baseUrl: string;
+  transport: string;
+  encryptedToken: { iv: string; tag: string; ciphertext: string } | null;
+  adapter: ProtocolAdapter | null;
+  connectedAt: string;
+}
+
+const accountBindings = new Map<string, AccountBrokerBinding>();
+const activeAdapters: Record<Exclude<ExtendedBrokerKind, 'Simulated' | 'Rithmic'>, ProtocolAdapter> = {
+  TradovateDemo: createBrokerAdapter('TradovateDemo'),
+  TradovateLive: createBrokerAdapter('TradovateLive'),
+  ProjectX: createBrokerAdapter('ProjectX'),
+  NinjaTrader: createBrokerAdapter('NinjaTrader'),
+  MetaTrader5: createBrokerAdapter('MetaTrader5'),
+  MetaTrader4: createBrokerAdapter('MetaTrader4'),
+  cTrader: createBrokerAdapter('cTrader'),
+  InteractiveBrokers: createBrokerAdapter('InteractiveBrokers'),
+  DXtrade: createBrokerAdapter('DXtrade'),
+  TradeLocker: createBrokerAdapter('TradeLocker'),
+  MatchTrader: createBrokerAdapter('MatchTrader'),
+  TradingView: createBrokerAdapter('TradingView'),
+  SierraChart: createBrokerAdapter('SierraChart'),
+  CQG: createBrokerAdapter('CQG'),
+  TradeStation: createBrokerAdapter('TradeStation'),
+  OANDA: createBrokerAdapter('OANDA'),
+  Alpaca: createBrokerAdapter('Alpaca'),
+  Ironbeam: createBrokerAdapter('Ironbeam'),
+  Quantower: createBrokerAdapter('Quantower'),
+  MultiCharts: createBrokerAdapter('MultiCharts'),
+  CryptoExchange: createBrokerAdapter('CryptoExchange'),
+  FIX44: createBrokerAdapter('FIX44'),
+};
+
+class SimulatedAdapter {
+  private pos: Record<string, number> = {};
+  private sent = new Set<string>();
+
+  place(symbol: string, side: 'buy' | 'sell', qty: number, orderId: string): boolean {
+    if (this.sent.has(orderId)) return false;
+    this.sent.add(orderId);
+    this.pos[symbol] = (this.pos[symbol] || 0) + (side === 'buy' ? qty : -qty);
+    return true;
+  }
+
+  position(symbol: string): number {
+    return this.pos[symbol] || 0;
+  }
+
+  flatten(): void {
+    this.pos = {};
+  }
+}
+
+const serverSimAdapter = new SimulatedAdapter();
+const rithmicAdapter = new RithmicBrokerAdapter();
+
+// Live Economic Calendar cache (10 minute TTL)
+interface NormalizedCalEvent {
+  id: string;
+  timeIso: string;
+  displayTime: string;
+  name: string;
+  currency: string;
+  impact: 'high' | 'medium';
+  forecast: string;
+  previous: string;
+}
+let calendarCache: { fetchedAtMs: number; source: 'live_feed' | 'fallback_schedule'; events: NormalizedCalEvent[] } | null = null;
+
+// SSE client registry
+const sseClients = new Set<express.Response>();
+
+function stepMarketPrice() {
+  const t0 = process.hrtime.bigint();
+  let delta = 0;
+  if (marketState.regime === 'normal') {
+    delta = (Math.random() - 0.5) * 1.5;
+  } else if (marketState.regime === 'trend_up') {
+    delta = (Math.random() - 0.3) * 2.25;
+  } else if (marketState.regime === 'flash_drop') {
+    delta = -(1.5 + Math.random() * 3.5);
+  } else if (marketState.regime === 'volatile') {
+    delta = (Math.random() - 0.5) * 7.5;
+  }
+  marketState.price = Math.max(19500, Math.round((marketState.price + delta) * 4) / 4);
+  marketState.esPrice = Math.max(5400, Math.round((marketState.esPrice + delta * 0.25) * 4) / 4);
+  const elapsedUs = Number(process.hrtime.bigint() - t0) / 1000;
+  recordLatencyUs(Math.max(0.5, elapsedUs));
+
+  const payload = JSON.stringify({
+    type: 'tick',
+    symbol: marketState.symbol,
+    price: marketState.price,
+    esPrice: marketState.esPrice,
+    regime: marketState.regime,
+    ts: Date.now(),
+    latencyUs: Math.round(elapsedUs * 10) / 10,
+  });
+  for (const res of sseClients) {
+    res.write(`data: ${payload}\n\n`);
+  }
+}
+
+async function flattenActiveSessionAndBindings() {
+  const tasks: Array<Promise<unknown>> = [];
+  serverSimAdapter.flatten();
+
+  if (brokerSession.mode === 'Rithmic') {
+    const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+    tasks.push(rithmicAdapter.flattenAll(token));
+  } else if (brokerSession.mode !== 'Simulated') {
+    const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+    tasks.push(
+      activeAdapters[brokerSession.mode].flattenAll(
+        brokerSession.accountSpec,
+        brokerSession.accountId,
+        token,
+        brokerSession.baseUrl
+      )
+    );
+  }
+
+  for (const binding of accountBindings.values()) {
+    const token = binding.encryptedToken ? decryptSecret(binding.encryptedToken) : undefined;
+    if (binding.mode === 'Rithmic') {
+      tasks.push(rithmicAdapter.flattenAll(token));
+    } else if (binding.adapter) {
+      tasks.push(binding.adapter.flattenAll(binding.accountSpec, binding.accountId, token, binding.baseUrl));
+    }
+  }
+
+  await Promise.allSettled(tasks);
+}
+
+async function executeServerWatchdogFlatten(customReason?: string) {
+  const t0 = process.hrtime.bigint();
+  watchdogState.autoFlattenTriggered = true;
+  watchdogState.openPositionsCount = 0;
+  await flattenActiveSessionAndBindings();
+  const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+  recordLatencyUs(elapsedUs);
+  const reason = customReason || `Client heartbeat lost > ${watchdogState.graceSec}s; server watchdog flattened positions.`;
+  durableState.watchdogEvents = [
+    {
+      id: `wd-${Date.now()}`,
+      ts: new Date().toISOString(),
+      reason,
+      accountsFlattened: Math.max(1, accountBindings.size),
+      latencyUs: elapsedUs,
+    },
+    ...durableState.watchdogEvents,
+  ].slice(0, 25);
+  saveDurableState(durableState);
+
+  const eventPayload = JSON.stringify({
+    type: 'watchdog_flatten',
+    reason,
+    latencyUs: elapsedUs,
+    ts: Date.now(),
+  });
+  for (const res of sseClients) {
+    res.write(`data: ${eventPayload}\n\n`);
+  }
+  appendServerAuditEntry({
+    category: 'cloud_enforcer',
+    outcome: 'saved',
+    action: 'Cloud Watchdog Auto-Flatten',
+    reason,
+    estimatedSavedUsd: 450,
+    latencyUs: elapsedUs,
+    source: 'server_watchdog',
+  });
+  return { reason, latencyUs: elapsedUs };
+}
+
+async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<PersistedCloudEnforcerEvent[]> {
+  if (!durableState.cloudEnforcerEnabled) return [];
+  durableState.cloudEnforcerTicksEvaluated += 1;
+  durableState.cloudEnforcerLastSweepAt = new Date().toISOString();
+  const triggeredEvents: PersistedCloudEnforcerEvent[] = [];
+
+  for (const acct of syncedCloudAccounts.values()) {
+    if (acct.position === 0 || acct.status === 'closed') continue;
+    const markPx =
+      acct.symbol === 'ES' || acct.symbol === 'MES'
+        ? marketState.esPrice
+        : acct.symbol === 'NQ' || acct.symbol === 'MNQ'
+        ? marketState.price
+        : acct.avgPrice;
+    const floatPnl = (markPx - acct.avgPrice) * acct.position * acct.pointValue;
+    const equity = acct.balance + floatPnl;
+    const dailyUsed = Math.max(0, acct.dayStartBalance - equity) / Math.max(1, acct.dailyLossLimit);
+    const ddUsed = Math.max(0, acct.peakEquity - equity) / Math.max(1, acct.maxDrawdown);
+    const worst = Math.max(dailyUsed, ddUsed);
+
+    const binding = durableState.accountTemplateBindings[acct.id];
+    const tpl = binding ? durableState.riskTemplates.find((t) => t.id === binding.templateId) : undefined;
+    const hitPerPosSl =
+      tpl?.perPositionLossLimitUsd && tpl.perPositionLossLimitUsd > 0 && floatPnl <= -tpl.perPositionLossLimitUsd;
+    const hitLimit = worst >= (acct.safetyPct || 0.85);
+
+    if (hitLimit || hitPerPosSl) {
+      acct.position = 0;
+      acct.status = hitLimit ? 'closed' : acct.status;
+      acct.balance = Math.round(equity * 100) / 100;
+      acct.equity = acct.balance;
+      await flattenActiveSessionAndBindings();
+      const savedUsd = Math.max(
+        150,
+        Math.round(acct.dailyLossLimit * Math.max(0.15, 1 - worst))
+      );
+      const triggerName = hitPerPosSl
+        ? `Cloud Template SL (-$${Math.abs(Math.round(floatPnl))})`
+        : `Cloud ${Math.round(worst * 100)}% Limit Auto-Flatten`;
+      const ev: PersistedCloudEnforcerEvent = {
+        id: `ce-${Date.now()}-${acct.id}`,
+        ts: new Date().toISOString(),
+        accountId: acct.id,
+        accountName: acct.accountName,
+        trigger: triggerName,
+        detail: `${triggerName} executed server-side (desktop terminal ${
+          durableState.desktopTerminalConnected ? 'online' : 'CLOSED / offline'
+        }).`,
+        savedUsd,
+        terminalWasOffline: !durableState.desktopTerminalConnected,
+      };
+      triggeredEvents.push(ev);
+      durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+      appendServerAuditEntry({
+        category: 'cloud_enforcer',
+        outcome: 'saved',
+        action: triggerName,
+        reason: ev.detail,
+        accountName: acct.accountName,
+        firm: acct.firm,
+        symbol: acct.symbol,
+        estimatedSavedUsd: savedUsd,
+        source: 'cloud_enforcer',
+      });
+      for (const res of sseClients) {
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'cloud_flatten',
+            accountId: acct.id,
+            accountName: acct.accountName,
+            reason: ev.detail,
+            ts: Date.now(),
+          })}\n\n`
+        );
+      }
+    }
+  }
+
+  if (manualTrigger && triggeredEvents.length === 0) {
+    const ev: PersistedCloudEnforcerEvent = {
+      id: `ce-ok-${Date.now()}`,
+      ts: new Date().toISOString(),
+      accountId: 'ALL',
+      accountName: `${syncedCloudAccounts.size} Protected Accounts`,
+      trigger: 'Cloud Sweep Verified',
+      detail: `Server-side cloud risk check passed across ${syncedCloudAccounts.size} synced account(s) (Desktop terminal ${
+        durableState.desktopTerminalConnected ? 'online' : 'CLOSED / OFFLINE'
+      }).`,
+      savedUsd: 0,
+      terminalWasOffline: !durableState.desktopTerminalConnected,
+    };
+    durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+    triggeredEvents.push(ev);
+  }
+  saveDurableState(durableState);
+  return triggeredEvents;
+}
+
+setInterval(() => {
+  if (marketState.streaming) {
+    stepMarketPrice();
+  }
+  if (durableState.cloudEnforcerEnabled && syncedCloudAccounts.size > 0) {
+    void runCloudIndependentRiskSweep(false);
+  }
+  if (
+    watchdogState.armed &&
+    watchdogState.openPositionsCount > 0 &&
+    !watchdogState.autoFlattenTriggered &&
+    Date.now() - watchdogState.lastHeartbeatMs > watchdogState.graceSec * 1000
+  ) {
+    void executeServerWatchdogFlatten();
+  }
+}, 700);
+
+// ---------------------------------------------------------------------------
+// 4. Express App & API Routes
+// ---------------------------------------------------------------------------
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '8mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      serverTime: new Date().toISOString(),
+      latency: getLatencyReport(),
+      brokerMode: brokerSession.mode,
+      boundAccountsCount: accountBindings.size,
+      durableStoreActive: true,
+    });
+  });
+
+  // SSE Live Price Feed
+  app.get('/api/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'tick',
+        symbol: marketState.symbol,
+        price: marketState.price,
+        esPrice: marketState.esPrice,
+        regime: marketState.regime,
+        ts: Date.now(),
+        latencyUs: 1.2,
+      })}\n\n`
+    );
+
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
+  });
+
+  app.post('/api/feed/regime', (req, res) => {
+    const { regime, price, streaming } = req.body || {};
+    if (regime && ['normal', 'trend_up', 'flash_drop', 'volatile'].includes(regime)) {
+      marketState.regime = regime;
+    }
+    if (typeof price === 'number' && price > 1000) {
+      marketState.price = Math.round(price * 4) / 4;
+    }
+    if (typeof streaming === 'boolean') {
+      marketState.streaming = streaming;
+    }
+    stepMarketPrice();
+    res.json({ ok: true, marketState });
+  });
+
+  // Server Watchdog Heartbeat (Durable persistence across restarts)
+  app.post('/api/watchdog/heartbeat', (req, res) => {
+    const { openPositionsCount, armed, graceSec } = req.body || {};
+    watchdogState.lastHeartbeatMs = Date.now();
+    watchdogState.autoFlattenTriggered = false;
+    if (typeof openPositionsCount === 'number') watchdogState.openPositionsCount = openPositionsCount;
+    if (typeof armed === 'boolean') {
+      watchdogState.armed = armed;
+      durableState.watchdogArmed = armed;
+      saveDurableState(durableState);
+    }
+    if (typeof graceSec === 'number' && graceSec >= 3 && graceSec <= 60) {
+      watchdogState.graceSec = graceSec;
+      durableState.watchdogGraceSec = graceSec;
+      saveDurableState(durableState);
+    }
+    res.json({
+      ok: true,
+      watchdog: {
+        ...watchdogState,
+        ageMs: 0,
+      },
+      latency: getLatencyReport(),
+    });
+  });
+
+  app.get('/api/watchdog/status', (_req, res) => {
+    res.json({
+      ...watchdogState,
+      ageMs: Date.now() - watchdogState.lastHeartbeatMs,
+      events: durableState.watchdogEvents,
+      latency: getLatencyReport(),
+    });
+  });
+
+  app.post('/api/watchdog/test-flatten', async (_req, res) => {
+    const out = await executeServerWatchdogFlatten('Manual server watchdog fail-safe self-test executed.');
+    res.json({ ok: true, ...out, events: durableState.watchdogEvents });
+  });
+
+  // Live Economic Calendar Feed (#23)
+  app.get('/api/calendar/live', async (req, res) => {
+    const force = req.query.force === '1';
+    if (!force && calendarCache && Date.now() - calendarCache.fetchedAtMs < 600_000) {
+      return res.json({ ok: true, source: calendarCache.source, events: calendarCache.events });
+    }
+
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3000);
+      const resp = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json', {
+        signal: ctrl.signal,
+        headers: { Accept: 'application/json' },
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const raw = (await resp.json()) as Array<{
+          title?: string;
+          country?: string;
+          date?: string;
+          impact?: string;
+          forecast?: string;
+          previous?: string;
+        }>;
+        const filtered = raw
+          .filter((item) => item.country === 'USD' && (item.impact === 'High' || item.impact === 'Medium'))
+          .slice(0, 12)
+          .map((item, idx): NormalizedCalEvent => {
+            const iso = item.date || new Date().toISOString();
+            const dt = new Date(iso);
+            const displayTime = Number.isNaN(dt.getTime())
+              ? 'Scheduled'
+              : `${new Intl.DateTimeFormat('en-US', {
+                  timeZone: 'America/New_York',
+                  weekday: 'short',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                  hour12: true,
+                }).format(dt)} ET`;
+            return {
+              id: `ev-live-${idx}-${Date.now()}`,
+              timeIso: iso,
+              displayTime,
+              name: String(item.title || 'Economic Release'),
+              currency: String(item.country || 'USD'),
+              impact: item.impact === 'High' ? 'high' : 'medium',
+              forecast: String(item.forecast || '—'),
+              previous: String(item.previous || '—'),
+            };
+          });
+        if (filtered.length > 0) {
+          calendarCache = { fetchedAtMs: Date.now(), source: 'live_feed', events: filtered };
+          return res.json({ ok: true, source: 'live_feed', events: filtered });
+        }
+      }
+    } catch {
+      // graceful fallback below
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const fallback: NormalizedCalEvent[] = [
+      { id: 'ev-fb-1', timeIso: `${todayStr}T13:30:00Z`, displayTime: '8:30 AM EST', name: 'US CPI / PPI Window', currency: 'USD', impact: 'high', forecast: '0.3%', previous: '0.3%' },
+      { id: 'ev-fb-2', timeIso: `${todayStr}T14:45:00Z`, displayTime: '9:45 AM EST', name: 'S&P Global PMI', currency: 'USD', impact: 'medium', forecast: '54.8', previous: '55.0' },
+      { id: 'ev-fb-3', timeIso: `${todayStr}T15:00:00Z`, displayTime: '10:00 AM EST', name: 'ISM Manufacturing PMI', currency: 'USD', impact: 'high', forecast: '48.2', previous: '47.6' },
+      { id: 'ev-fb-4', timeIso: `${todayStr}T19:00:00Z`, displayTime: '2:00 PM EST', name: 'FOMC Rate / Minutes Window', currency: 'USD', impact: 'high', forecast: '—', previous: '—' },
+    ];
+    calendarCache = { fetchedAtMs: Date.now(), source: 'fallback_schedule', events: fallback };
+    res.json({ ok: true, source: 'fallback_schedule', events: fallback });
+  });
+
+  // Downloadable Local Workstation Bridge (#32)
+  app.get('/api/bridge/download', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="proguard-local-bridge.mjs"');
+    res.send(generateLocalBridgeScript());
+  });
+
+  // TradingView Webhook Gate
+  app.post('/api/webhook/tradingview', (req, res) => {
+    const payload = req.body || {};
+    const provided = String(payload.secret || '');
+    if (!timingSafeMatch(provided, webhookSecret)) {
+      return res.status(401).json({ status: 'rejected', reason: 'Invalid webhook secret (timingSafeEqual failed)' });
+    }
+    const required = ['id', 'symbol', 'action', 'qty'];
+    const missing = required.filter((k) => payload[k] === undefined || payload[k] === '');
+    const validActions = ['buy', 'sell', 'exit_long', 'exit_short'];
+    if (missing.length > 0 || !validActions.includes(payload.action)) {
+      return res.status(400).json({
+        status: 'rejected',
+        reason: `Invalid payload: ${missing.length ? 'missing ' + missing.join(', ') : 'unknown action'}`,
+      });
+    }
+    const eventData = {
+      type: 'webhook_order',
+      order: {
+        id: String(payload.id),
+        symbol: String(payload.symbol),
+        action: String(payload.action),
+        qty: Number(payload.qty),
+        stopTicks: payload.stop_ticks !== undefined && payload.stop_ticks !== null ? Number(payload.stop_ticks) : null,
+        tickValue: Number(payload.tick_value ?? 5),
+        receivedAt: new Date().toISOString(),
+      },
+    };
+    for (const client of sseClients) {
+      client.write(`data: ${JSON.stringify(eventData)}\n\n`);
+    }
+    res.json({ status: 'queued_through_risk_gate', order: eventData.order });
+  });
+
+  app.post('/api/webhook/rotate-secret', (req, res) => {
+    const { newSecret } = req.body || {};
+    if (typeof newSecret === 'string' && newSecret.trim().length >= 8) {
+      webhookSecret = newSecret.trim();
+      return res.json({ ok: true, maskedSecret: webhookSecret.slice(0, 4) + '••••' });
+    }
+    webhookSecret = 'pg_tv_' + crypto.randomBytes(12).toString('hex');
+    res.json({ ok: true, secret: webhookSecret });
+  });
+
+  // Unified Multi-Broker Connect Endpoint (All 15 Platforms)
+  app.post('/api/brokers/connect', async (req, res) => {
+    const { environment, accountSpec, accountId, accessToken, username, password, bridgeUrl, cid, sec } = req.body || {};
+    const validModes: ExtendedBrokerKind[] = [
+      'Simulated',
+      'TradovateDemo',
+      'TradovateLive',
+      'Rithmic',
+      'ProjectX',
+      'NinjaTrader',
+      'MetaTrader5',
+      'MetaTrader4',
+      'cTrader',
+      'InteractiveBrokers',
+      'DXtrade',
+      'TradeLocker',
+      'MatchTrader',
+      'TradingView',
+      'SierraChart',
+      'CQG',
+      'TradeStation',
+      'OANDA',
+      'Alpaca',
+      'Ironbeam',
+      'Quantower',
+      'MultiCharts',
+      'CryptoExchange',
+      'FIX44',
+    ];
+    const mode: ExtendedBrokerKind = validModes.includes(environment) ? environment : 'Simulated';
+
+    if (mode === 'Simulated') {
+      brokerSession.mode = 'Simulated';
+      brokerSession.encryptedToken = null;
+      brokerSession.baseUrl = '';
+      brokerSession.transport = 'simulated';
+      brokerSession.accountSpec = accountSpec || 'SIM-DEMO-01';
+      return res.json({ ok: true, mode: brokerSession.mode, accountSpec: brokerSession.accountSpec, encryptedAtRest: true });
+    }
+
+    if (mode === 'Rithmic') {
+      const { systemName, fcmId, ibId, gatewayUrl, userId } = req.body || {};
+      const secretPayload = String(accessToken || password || '').trim();
+      if (!secretPayload && !username && !userId) {
+        return res.status(400).json({ ok: false, error: 'Provide Rithmic User ID + Password or API/Bridge Token.' });
+      }
+      const cred = secretPayload || `${userId || username}:rithmic`;
+      const result = await rithmicAdapter.connect(
+        {
+          environment: 'Rithmic',
+          systemName: String(systemName || 'Rithmic Paper Trading'),
+          fcmId: String(fcmId || 'Rithmic'),
+          ibId: String(ibId || 'ProGuard'),
+          accountSpec: String(accountSpec || 'RITHMIC-01'),
+          accountId: String(accountId || '101'),
+          gatewayUrl: String(gatewayUrl || bridgeUrl || ''),
+          userId: String(userId || username || ''),
+        },
+        cred
+      );
+      brokerSession.mode = 'Rithmic';
+      brokerSession.baseUrl = String(gatewayUrl || bridgeUrl || '').trim();
+      brokerSession.accountSpec = result.accountSpec;
+      brokerSession.accountId = Number(accountId || 101);
+      brokerSession.encryptedToken = encryptSecret(cred);
+      brokerSession.transport = result.gatewayMode;
+      brokerSession.connectedAt = new Date().toISOString();
+      brokerSession.sentOrderIds.clear();
+      recordLatencyUs(result.connectLatencyUs);
+
+      return res.json({
+        ok: true,
+        mode: brokerSession.mode,
+        accountSpec: brokerSession.accountSpec,
+        gatewayMode: result.gatewayMode,
+        systemName: result.systemName,
+        connectLatencyUs: result.connectLatencyUs,
+        warning: result.warning,
+        encryptedTokenPreview: brokerSession.encryptedToken.ciphertext.slice(0, 16) + '...',
+        connectedAt: brokerSession.connectedAt,
+      });
+    }
+
+    // Use dedicated protocol adapter for TradovateDemo, TradovateLive, ProjectX, NinjaTrader, MetaTrader5, cTrader
+    const adapter = activeAdapters[mode];
+    const conn = await adapter.connect({
+      mode,
+      accountSpec: String(accountSpec || `${mode.toUpperCase()}-01`),
+      accountId: Number(accountId || 101),
+      baseUrl: bridgeUrl ? String(bridgeUrl) : undefined,
+      username: username ? String(username) : undefined,
+      password: password ? String(password) : undefined,
+      accessToken: accessToken ? String(accessToken) : undefined,
+      cid: cid ? Number(cid) : undefined,
+      sec: sec ? String(sec) : undefined,
+    });
+
+    if (!conn.ok || !conn.token) {
+      return res.status(400).json({ ok: false, error: conn.error || `Unable to connect ${mode} adapter` });
+    }
+
+    brokerSession.mode = mode;
+    brokerSession.baseUrl = conn.resolvedBaseUrl;
+    brokerSession.accountSpec = String(accountSpec || `${mode.toUpperCase()}-01`);
+    brokerSession.accountId = Number(accountId || 101);
+    brokerSession.encryptedToken = encryptSecret(conn.token);
+    brokerSession.transport = conn.transport;
+    brokerSession.connectedAt = new Date().toISOString();
+    brokerSession.sentOrderIds.clear();
+    recordLatencyUs(conn.latencyUs);
+
+    return res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      accountSpec: brokerSession.accountSpec,
+      transport: conn.transport,
+      connectLatencyUs: conn.latencyUs,
+      warning: conn.warning,
+      encryptedTokenPreview: brokerSession.encryptedToken.ciphertext.slice(0, 16) + '...',
+      connectedAt: brokerSession.connectedAt,
+    });
+  });
+
+  // Per-Account Independent Broker Session Binding (#12)
+  app.post('/api/brokers/account/bind', async (req, res) => {
+    const {
+      tradingAccountId,
+      accountName,
+      environment,
+      accountSpec,
+      accountId,
+      accessToken,
+      username,
+      password,
+      bridgeUrl,
+    } = req.body || {};
+    if (!tradingAccountId) {
+      return res.status(400).json({ ok: false, error: 'tradingAccountId is required.' });
+    }
+    const mode = (environment || 'Simulated') as ExtendedBrokerKind;
+    if (mode === 'Simulated') {
+      accountBindings.delete(String(tradingAccountId));
+      return res.json({ ok: true, tradingAccountId, mode: 'Simulated', totalBound: accountBindings.size });
+    }
+
+    const rawSecret = String(accessToken || password || `${username || accountSpec || 'acct'}:key`).trim();
+    let transport = 'bridge_http';
+    let resolvedUrl = String(bridgeUrl || '').trim();
+    let adapter: ProtocolAdapter | null = null;
+    let warning: string | undefined;
+
+    if (mode === 'Rithmic') {
+      const r = await rithmicAdapter.connect(
+        {
+          environment: 'Rithmic',
+          systemName: String(req.body?.systemName || 'Rithmic Paper Trading'),
+          fcmId: String(req.body?.fcmId || 'Rithmic'),
+          ibId: String(req.body?.ibId || 'ProGuard'),
+          accountSpec: String(accountSpec || 'RITHMIC-01'),
+          accountId: String(accountId || '101'),
+          gatewayUrl: resolvedUrl,
+          userId: String(username || ''),
+        },
+        rawSecret
+      );
+      transport = r.gatewayMode;
+      warning = r.warning;
+    } else {
+      adapter = createBrokerAdapter(mode);
+      const r = await adapter.connect({
+        mode,
+        accountSpec: String(accountSpec || tradingAccountId),
+        accountId: Number(accountId || 101),
+        baseUrl: resolvedUrl || undefined,
+        username: username ? String(username) : undefined,
+        password: password ? String(password) : undefined,
+        accessToken: accessToken ? String(accessToken) : undefined,
+      });
+      if (!r.ok) {
+        return res.status(400).json({ ok: false, error: r.error || `Failed to bind ${mode}` });
+      }
+      transport = r.transport;
+      resolvedUrl = r.resolvedBaseUrl;
+      warning = r.warning;
+    }
+
+    accountBindings.set(String(tradingAccountId), {
+      tradingAccountId: String(tradingAccountId),
+      accountName: String(accountName || tradingAccountId),
+      mode,
+      accountSpec: String(accountSpec || 'ACCT-01'),
+      accountId: Number(accountId || 101),
+      baseUrl: resolvedUrl,
+      transport,
+      encryptedToken: encryptSecret(rawSecret),
+      adapter,
+      connectedAt: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      tradingAccountId,
+      mode,
+      transport,
+      warning,
+      totalBound: accountBindings.size,
+    });
+  });
+
+  app.get('/api/brokers/sessions', (_req, res) => {
+    const bindings = Array.from(accountBindings.values()).map((b) => ({
+      tradingAccountId: b.tradingAccountId,
+      accountName: b.accountName,
+      mode: b.mode,
+      accountSpec: b.accountSpec,
+      transport: b.transport,
+      connectedAt: b.connectedAt,
+      encrypted: Boolean(b.encryptedToken),
+    }));
+    res.json({
+      ok: true,
+      primarySession: {
+        mode: brokerSession.mode,
+        accountSpec: brokerSession.accountSpec,
+        transport: brokerSession.transport,
+        connectedAt: brokerSession.connectedAt,
+      },
+      accountBindings: bindings,
+    });
+  });
+
+  // Concurrent Multi-Account Copier Dispatch (#12)
+  app.post('/api/brokers/copier/dispatch', async (req, res) => {
+    const t0 = process.hrtime.bigint();
+    const { orderId, symbol, side, copierMode, legs } = req.body || {};
+    if (!orderId || !symbol || !side || !Array.isArray(legs)) {
+      return res.status(400).json({ ok: false, error: 'orderId, symbol, side, and legs[] are required.' });
+    }
+
+    const dispatches = await Promise.all(
+      legs.map(async (leg: { accountId: string; qty: number }) => {
+        const binding = accountBindings.get(String(leg.accountId));
+        if (!binding) {
+          if (brokerSession.mode === 'Rithmic') {
+            const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+            const out = await rithmicAdapter.placeOrder(
+              { orderId: `${orderId}-${leg.accountId}`, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(leg.qty) },
+              token
+            );
+            return { accountId: leg.accountId, mode: 'Rithmic', transport: rithmicAdapter.telemetry().gatewayMode, preview: out.binaryFrameHex.slice(0, 16), latencyUs: out.latencyUs };
+          }
+          if (brokerSession.mode !== 'Simulated') {
+            const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+            const out = await activeAdapters[brokerSession.mode].placeOrder(
+              { orderId: `${orderId}-${leg.accountId}`, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(leg.qty), accountSpec: brokerSession.accountSpec, accountId: brokerSession.accountId },
+              token,
+              brokerSession.baseUrl
+            );
+            return { accountId: leg.accountId, mode: brokerSession.mode, transport: out.transport, preview: out.protocolFramePreview, latencyUs: out.latencyUs };
+          }
+          serverSimAdapter.place(String(symbol), side === 'sell' ? 'sell' : 'buy', Number(leg.qty), `${orderId}-${leg.accountId}`);
+          return { accountId: leg.accountId, mode: 'Simulated', transport: 'paper_fallback', preview: `SIM:${side}:${symbol}x${leg.qty}`, latencyUs: 1.4 };
+        }
+
+        const token = binding.encryptedToken ? decryptSecret(binding.encryptedToken) : undefined;
+        if (binding.mode === 'Rithmic') {
+          const out = await rithmicAdapter.placeOrder(
+            { orderId: `${orderId}-${leg.accountId}`, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(leg.qty) },
+            token
+          );
+          return { accountId: leg.accountId, mode: 'Rithmic', transport: binding.transport, preview: out.binaryFrameHex.slice(0, 16), latencyUs: out.latencyUs };
+        }
+        if (binding.adapter) {
+          const out = await binding.adapter.placeOrder(
+            { orderId: `${orderId}-${leg.accountId}`, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(leg.qty), accountSpec: binding.accountSpec, accountId: binding.accountId },
+            token,
+            binding.baseUrl
+          );
+          return { accountId: leg.accountId, mode: binding.mode, transport: out.transport, preview: out.protocolFramePreview, latencyUs: out.latencyUs };
+        }
+        return { accountId: leg.accountId, mode: binding.mode, transport: 'paper_fallback', preview: `${binding.mode}:${side}:${symbol}`, latencyUs: 2.0 };
+      })
+    );
+
+    const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+    recordLatencyUs(elapsedUs);
+    res.json({ ok: true, copierMode: copierMode || 'cloud', dispatches, totalLatencyUs: elapsedUs });
+  });
+
+  // Dedicated Rithmic R|Protocol Endpoints
+  app.post('/api/brokers/rithmic/connect', async (req, res) => {
+    const { environment, systemName, fcmId, ibId, accountSpec, accountId, gatewayUrl, userId, username, password, accessToken } = req.body || {};
+    const cred = String(accessToken || password || '').trim();
+    if (!cred && !userId && !username) {
+      return res.status(400).json({ ok: false, error: 'Provide Rithmic User ID + Password or an API / Bridge token.' });
+    }
+    const rawSecret = cred || `${userId || username}:rithmic`;
+    const rEnv = environment === 'RithmicLive' ? 'RithmicLive' : environment === 'RithmicPaper' ? 'RithmicPaper' : 'Rithmic';
+    const result = await rithmicAdapter.connect(
+      {
+        environment: rEnv,
+        systemName: String(systemName || 'Rithmic Paper Trading'),
+        fcmId: String(fcmId || 'Rithmic'),
+        ibId: String(ibId || 'ProGuard'),
+        accountSpec: String(accountSpec || 'RITHMIC-01'),
+        accountId: String(accountId || '101'),
+        gatewayUrl: String(gatewayUrl || ''),
+        userId: String(userId || username || ''),
+      },
+      rawSecret
+    );
+    brokerSession.mode = 'Rithmic';
+    brokerSession.baseUrl = String(gatewayUrl || '').trim();
+    brokerSession.accountSpec = result.accountSpec;
+    brokerSession.accountId = Number(accountId || 101);
+    brokerSession.encryptedToken = encryptSecret(rawSecret);
+    brokerSession.transport = result.gatewayMode;
+    brokerSession.connectedAt = new Date().toISOString();
+    brokerSession.sentOrderIds.clear();
+    recordLatencyUs(result.connectLatencyUs);
+
+    res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      environment: rEnv,
+      accountSpec: brokerSession.accountSpec,
+      systemName: result.systemName,
+      gatewayMode: result.gatewayMode,
+      connectLatencyUs: result.connectLatencyUs,
+      warning: result.warning,
+      encryptedTokenPreview: brokerSession.encryptedToken.ciphertext.slice(0, 16) + '...',
+      connectedAt: brokerSession.connectedAt,
+      telemetry: rithmicAdapter.telemetry(),
+    });
+  });
+
+  app.get('/api/brokers/rithmic/telemetry', (_req, res) => {
+    res.json({ ok: true, telemetry: rithmicAdapter.telemetry() });
+  });
+
+  app.post('/api/brokers/rithmic/flatten', async (_req, res) => {
+    serverSimAdapter.flatten();
+    const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+    const out = await rithmicAdapter.flattenAll(token);
+    recordLatencyUs(out.latencyUs);
+    res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      flattenedSymbols: out.flattenedSymbols,
+      binaryFrameHex: out.binaryFrameHex,
+      latencyUs: out.latencyUs,
+    });
+  });
+
+  app.post('/api/brokers/tradovate/connect', async (req, res) => {
+    const { environment, accountSpec, accountId, accessToken, username, password, cid, sec } = req.body || {};
+    if (environment === 'Simulated') {
+      brokerSession.mode = 'Simulated';
+      brokerSession.encryptedToken = null;
+      brokerSession.baseUrl = '';
+      brokerSession.accountSpec = accountSpec || 'SIM-DEMO-01';
+      return res.json({ ok: true, mode: brokerSession.mode, accountSpec: brokerSession.accountSpec, encryptedAtRest: true });
+    }
+    const mode: 'TradovateLive' | 'TradovateDemo' = environment === 'TradovateLive' ? 'TradovateLive' : 'TradovateDemo';
+    const conn = await activeAdapters[mode].connect({
+      mode,
+      accountSpec: String(accountSpec || 'DEMO7'),
+      accountId: Number(accountId || 7),
+      accessToken,
+      username,
+      password,
+      cid,
+      sec,
+    });
+    if (!conn.ok || !conn.token) {
+      return res.status(400).json({ ok: false, error: conn.error || 'Tradovate connection failed' });
+    }
+    brokerSession.mode = mode;
+    brokerSession.baseUrl = conn.resolvedBaseUrl;
+    brokerSession.accountSpec = String(accountSpec || 'DEMO7');
+    brokerSession.accountId = Number(accountId || 7);
+    brokerSession.encryptedToken = encryptSecret(conn.token);
+    brokerSession.transport = conn.transport;
+    brokerSession.connectedAt = new Date().toISOString();
+    brokerSession.sentOrderIds.clear();
+
+    res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      accountSpec: brokerSession.accountSpec,
+      encryptedTokenPreview: brokerSession.encryptedToken.ciphertext.slice(0, 16) + '...',
+      connectedAt: brokerSession.connectedAt,
+    });
+  });
+
+  app.post('/api/brokers/order', async (req, res) => {
+    const t0 = process.hrtime.bigint();
+    const { orderId, symbol, side, qty, copierMode } = req.body || {};
+    if (!orderId || !symbol || !side || !qty) {
+      return res.status(400).json({ ok: false, error: 'Missing orderId, symbol, side, or qty.' });
+    }
+    const idempKey = String(orderId);
+    if (brokerSession.sentOrderIds.has(idempKey)) {
+      return res.json({ ok: true, deduplicated: true, mode: brokerSession.mode });
+    }
+    brokerSession.sentOrderIds.add(idempKey);
+    serverSimAdapter.place(String(symbol), side === 'sell' ? 'sell' : 'buy', Number(qty), idempKey);
+
+    let binaryFrameHex: string | undefined;
+    let protocolPreview: string | undefined;
+    let transport: string = 'simulated';
+
+    if (brokerSession.mode === 'Rithmic') {
+      const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+      const rithmicOut = await rithmicAdapter.placeOrder(
+        { orderId: idempKey, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(qty), orderType: 'Market' },
+        token
+      );
+      binaryFrameHex = rithmicOut.binaryFrameHex;
+      protocolPreview = `R|API:${binaryFrameHex.slice(0, 16)}...`;
+      transport = brokerSession.transport;
+    } else if (brokerSession.mode !== 'Simulated') {
+      const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
+      const out = await activeAdapters[brokerSession.mode].placeOrder(
+        {
+          orderId: idempKey,
+          symbol: String(symbol),
+          side: side === 'sell' ? 'sell' : 'buy',
+          qty: Number(qty),
+          orderType: 'Market',
+          accountSpec: brokerSession.accountSpec,
+          accountId: brokerSession.accountId,
+        },
+        token,
+        brokerSession.baseUrl
+      );
+      protocolPreview = out.protocolFramePreview;
+      transport = out.transport;
+    }
+
+    const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+    recordLatencyUs(Math.max(0.8, elapsedUs));
+    res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      transport,
+      copierMode: copierMode || 'cloud',
+      binaryFrameHex,
+      protocolPreview,
+      latencyUs: elapsedUs,
+    });
+  });
+
+  app.post('/api/brokers/flatten-all', async (_req, res) => {
+    const t0 = process.hrtime.bigint();
+    await flattenActiveSessionAndBindings();
+    const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+    recordLatencyUs(elapsedUs);
+    res.json({
+      ok: true,
+      mode: brokerSession.mode,
+      boundAccountsFlattened: accountBindings.size,
+      latencyUs: elapsedUs,
+    });
+  });
+
+  app.post('/api/brokers/tradovate/flatten', async (_req, res) => {
+    const t0 = process.hrtime.bigint();
+    await flattenActiveSessionAndBindings();
+    const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+    recordLatencyUs(elapsedUs);
+    res.json({ ok: true, mode: brokerSession.mode, latencyUs: elapsedUs });
+  });
+
+  // Public Investor Share Portal API (Persisted in durableState)
+  app.post('/api/share/publish', (req, res) => {
+    const { tokenHash, label, ownerName, scopes, expiresAt, headHash, snapshot } = req.body || {};
+    if (!tokenHash || !Array.isArray(scopes)) {
+      return res.status(400).json({ ok: false, error: 'tokenHash and scopes[] are required.' });
+    }
+    durableState.shares[String(tokenHash)] = {
+      tokenHash: String(tokenHash),
+      label: String(label || 'Investor Review'),
+      ownerName: String(ownerName || 'ProGuard Trader'),
+      scopes: scopes.map(String),
+      expiresAt: Number(expiresAt || Date.now() + 86_400_000),
+      revoked: false,
+      headHash: String(headHash || ''),
+      snapshot: snapshot || {},
+    };
+    saveDurableState(durableState);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/share/:tokenHash/revoke', (req, res) => {
+    const rec = durableState.shares[req.params.tokenHash];
+    if (rec) {
+      rec.revoked = true;
+      saveDurableState(durableState);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/share/:rawToken', (req, res) => {
+    const raw = req.params.rawToken;
+    const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+    const rec = durableState.shares[hash] || durableState.shares[raw];
+    if (!rec) {
+      return res.status(404).json({ ok: false, error: 'Share link not found or not yet published to server.' });
+    }
+    if (rec.revoked) {
+      return res.status(403).json({ ok: false, error: 'This investor share link was revoked by the account owner.' });
+    }
+    if (Date.now() > rec.expiresAt) {
+      return res.status(410).json({ ok: false, error: 'This investor share link has expired.' });
+    }
+    const filtered: Record<string, unknown> = {};
+    for (const sc of rec.scopes) {
+      if (sc in rec.snapshot) {
+        filtered[sc] = rec.snapshot[sc as keyof typeof rec.snapshot];
+      }
+    }
+    res.json({
+      ok: true,
+      label: rec.label,
+      ownerName: rec.ownerName,
+      scopes: rec.scopes,
+      expiresAt: rec.expiresAt,
+      headHash: rec.headHash,
+      data: filtered,
+    });
+  });
+
+  // Shared Multi-User Community Feed API (#34)
+  app.get('/api/community/posts', (_req, res) => {
+    res.json({ ok: true, posts: durableState.communityPosts });
+  });
+
+  app.post('/api/community/posts', (req, res) => {
+    const { author, badge, symbol, bias, title, body } = req.body || {};
+    if (!title || !body) {
+      return res.status(400).json({ ok: false, error: 'title and body are required.' });
+    }
+    const post: PersistedCommunityPost = {
+      id: `cp-${Date.now()}`,
+      author: String(author || 'ProGuard Trader').slice(0, 60),
+      badge: String(badge || 'Verified Risk Account').slice(0, 50),
+      symbol: String(symbol || 'NQ').toUpperCase().slice(0, 16),
+      bias: ['Bullish', 'Bearish', 'Neutral', 'Review'].includes(bias) ? bias : 'Bullish',
+      title: String(title).slice(0, 140),
+      body: String(body).slice(0, 1200),
+      likes: 1,
+      createdAt: `${formatTime12h(new Date(), { timeZone: 'America/New_York' })} ET · Shared`,
+    };
+    durableState.communityPosts = [post, ...durableState.communityPosts].slice(0, 100);
+    saveDurableState(durableState);
+    res.json({ ok: true, post, posts: durableState.communityPosts });
+  });
+
+  app.post('/api/community/posts/:id/like', (req, res) => {
+    const target = durableState.communityPosts.find((p) => p.id === req.params.id);
+    if (target) {
+      target.likes += 1;
+      saveDurableState(durableState);
+    }
+    res.json({ ok: true, posts: durableState.communityPosts });
+  });
+
+  // Shared Support Ticket Backend API (#34)
+  app.get('/api/support/tickets', (_req, res) => {
+    res.json({ ok: true, tickets: durableState.supportTickets });
+  });
+
+  app.post('/api/support/tickets', async (req, res) => {
+    const { subject, category, priority, message } = req.body || {};
+    if (!subject || !message) {
+      return res.status(400).json({ ok: false, error: 'subject and message are required.' });
+    }
+    const ticket: PersistedSupportTicket = {
+      id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
+      subject: String(subject).slice(0, 140),
+      category: ['Broker API', 'Firm Rules', 'Billing & SLA', 'Bug Report'].includes(category) ? category : 'Broker API',
+      priority: priority === 'Urgent' ? 'Urgent' : 'Normal',
+      message: String(message).slice(0, 2000),
+      status: 'Open',
+      createdAt: formatDateTime12h(new Date(), { includeSeconds: true }),
+    };
+    durableState.supportTickets = [ticket, ...durableState.supportTickets].slice(0, 100);
+    saveDurableState(durableState);
+
+    if (durableState.alertChannels.webhookUrl) {
+      void fetch(durableState.alertChannels.webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: `[ProGuard Support ${ticket.priority}] ${ticket.id} (${ticket.category}): ${ticket.subject} — ${ticket.message}`,
+        }),
+      }).catch(() => {});
+    }
+
+    res.json({ ok: true, ticket, tickets: durableState.supportTickets });
+  });
+
+  app.patch('/api/support/tickets/:id', (req, res) => {
+    const { status } = req.body || {};
+    const target = durableState.supportTickets.find((t) => t.id === req.params.id);
+    if (!target) return res.status(404).json({ ok: false, error: 'Ticket not found.' });
+    if (['Open', 'In Review', 'Resolved'].includes(status)) {
+      target.status = status;
+      saveDurableState(durableState);
+    }
+    res.json({ ok: true, ticket: target, tickets: durableState.supportTickets });
+  });
+
+  // Live Mentor Cohort Backend API (#35)
+  app.get('/api/mentor/cohort', (_req, res) => {
+    // Dynamically refresh any cohort member linked to a live consent share token
+    const refreshed = durableState.mentorCohort.map((m) => {
+      if (!m.shareToken) return m;
+      const hash = crypto.createHash('sha256').update(m.shareToken, 'utf8').digest('hex');
+      const rec = durableState.shares[hash] || durableState.shares[m.shareToken];
+      if (!rec || rec.revoked || Date.now() > rec.expiresAt) return m;
+      const summary = rec.snapshot.summary as { netPnl?: number; winRate?: number } | undefined;
+      return {
+        ...m,
+        netPnl: typeof summary?.netPnl === 'number' ? Math.round(summary.netPnl) : m.netPnl,
+        winRate: typeof summary?.winRate === 'number' ? Math.round(summary.winRate * 10) / 10 : m.winRate,
+        verifiedLive: true,
+      };
+    });
+    res.json({ ok: true, cohort: refreshed });
+  });
+
+  app.post('/api/mentor/cohort', (req, res) => {
+    const { shareToken, note } = req.body || {};
+    const raw = String(shareToken || '').trim();
+    if (!raw) return res.status(400).json({ ok: false, error: 'Student consent share token is required.' });
+    const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+    const rec = durableState.shares[hash] || durableState.shares[raw];
+    if (!rec) return res.status(404).json({ ok: false, error: 'Share token not found on server.' });
+    if (rec.revoked || Date.now() > rec.expiresAt) {
+      return res.status(403).json({ ok: false, error: 'Student share token is revoked or expired.' });
+    }
+    const summary = rec.snapshot.summary as { netPnl?: number; winRate?: number } | undefined;
+    const member: PersistedMentorMember = {
+      id: `m-live-${Date.now()}`,
+      name: `${rec.ownerName} (${rec.label})`,
+      shareToken: raw,
+      winRate: typeof summary?.winRate === 'number' ? Math.round(summary.winRate * 10) / 10 : 0,
+      netPnl: typeof summary?.netPnl === 'number' ? Math.round(summary.netPnl) : 0,
+      ddEfficiency: 90,
+      maxLimitUsedPct: 25,
+      note: String(note || 'Enrolled via live SHA-256 consent share link.'),
+      verifiedLive: true,
+      updatedAt: new Date().toISOString(),
+    };
+    durableState.mentorCohort = [member, ...durableState.mentorCohort];
+    saveDurableState(durableState);
+    res.json({ ok: true, member, cohort: durableState.mentorCohort });
+  });
+
+  app.patch('/api/mentor/cohort/:id/note', (req, res) => {
+    const { note } = req.body || {};
+    const member = durableState.mentorCohort.find((m) => m.id === req.params.id);
+    if (!member) return res.status(404).json({ ok: false, error: 'Cohort member not found.' });
+    member.note = String(note || '').slice(0, 400);
+    member.updatedAt = new Date().toISOString();
+    saveDurableState(durableState);
+    res.json({ ok: true, member });
+  });
+
+  // Automated 1-Hour Prop Firm Rule-Watcher Verification Engine (Persisted across restarts)
+  const RULE_VERIFICATION_INTERVAL_MS = 60 * 60 * 1000; // Every 1 hour
+  const DEFAULT_WATCHED_FIRMS: Array<{ firm: string; sourceUrl: string }> = [
+    { firm: 'Apex Trader Funding', sourceUrl: 'https://support.apextraderfunding.com' },
+    { firm: 'Topstep', sourceUrl: 'https://help.topstep.com' },
+    { firm: 'FTMO', sourceUrl: 'https://ftmo.com/en/faq' },
+    { firm: 'MyFundedFutures', sourceUrl: 'https://help.myfundedfutures.com' },
+    { firm: 'FundedNext Futures', sourceUrl: 'https://help.fundednext.com' },
+    { firm: 'Tradeify', sourceUrl: 'https://help.tradeify.co' },
+    { firm: 'Take Profit Trader', sourceUrl: 'https://takeprofittrader.com/help' },
+    { firm: 'Bulenox', sourceUrl: 'https://bulenox.com/faq' },
+    { firm: 'Earn2Trade', sourceUrl: 'https://www.earn2trade.com/gauntlet-mini' },
+    { firm: 'The5ers', sourceUrl: 'https://the5ers.com/high-stakes' },
+  ];
+
+  async function scanSingleFirmRule(firm: string, sourceUrl?: string, ruleText?: string) {
+    let content = typeof ruleText === 'string' ? ruleText : '';
+    let fetchedLive = false;
+    if (!content && typeof sourceUrl === 'string' && sourceUrl.startsWith('https://')) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 3500);
+        const r = await fetch(sourceUrl, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (r.ok) {
+          const html = await r.text();
+          content = html
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 6000);
+          if (content.length > 0) fetchedLive = true;
+        }
+      } catch {
+        // Graceful fallback
+      }
+    }
+    if (!content) {
+      content = `RULEBOOK_BASELINE_${firm}`;
+    }
+    const hash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+    const prev = durableState.ruleSnapshotHashes[String(firm)];
+    const comparable = Boolean(prev && (typeof ruleText === 'string' || prev.fetchedLive === fetchedLive));
+    const changed = Boolean(comparable && prev && prev.hash !== hash);
+    const scannedAt = new Date().toISOString().slice(0, 19) + 'Z';
+    durableState.ruleSnapshotHashes[String(firm)] = {
+      hash,
+      scannedAt,
+      fetchedLive,
+      sourceUrl: typeof sourceUrl === 'string' ? sourceUrl : prev?.sourceUrl,
+    };
+    return { ok: true, firm, hash: hash.slice(0, 16), changed, fetchedLive, scannedAt };
+  }
+
+  async function runHourlyRuleSweep(customFirms?: Array<{ firm: string; sourceUrl?: string }>) {
+    const targets = customFirms && customFirms.length > 0 ? customFirms : DEFAULT_WATCHED_FIRMS;
+    const seen = new Set<string>();
+    const uniqueTargets = targets.filter((t) => {
+      if (!t.firm || seen.has(t.firm)) return false;
+      seen.add(t.firm);
+      return true;
+    });
+
+    const results: Array<{ ok: boolean; firm: string; hash: string; changed: boolean; fetchedLive: boolean; scannedAt: string }> = [];
+    for (let i = 0; i < uniqueTargets.length; i += 4) {
+      const batch = uniqueTargets.slice(i, i + 4);
+      const batchOut = await Promise.all(
+        batch.map((item) => scanSingleFirmRule(item.firm, item.sourceUrl))
+      );
+      results.push(...batchOut);
+    }
+
+    const sweepIso = new Date().toISOString().slice(0, 19) + 'Z';
+    const nextIso = new Date(Date.now() + RULE_VERIFICATION_INTERVAL_MS).toISOString().slice(0, 19) + 'Z';
+    durableState.ruleLastHourlySweepAt = sweepIso;
+    durableState.ruleNextHourlySweepAt = nextIso;
+    saveDurableState(durableState);
+
+    return { results, lastSweepAt: sweepIso, nextSweepAt: nextIso };
+  }
+
+  const hourlyRuleTimer = setInterval(() => {
+    void runHourlyRuleSweep();
+  }, RULE_VERIFICATION_INTERVAL_MS);
+  hourlyRuleTimer.unref();
+
+  // Populate initial snapshot state shortly after server boot if stale (>1h) or empty
+  const bootAgeMs = durableState.ruleLastHourlySweepAt
+    ? Date.now() - Date.parse(durableState.ruleLastHourlySweepAt)
+    : Number.POSITIVE_INFINITY;
+  if (bootAgeMs >= RULE_VERIFICATION_INTERVAL_MS) {
+    setTimeout(() => {
+      void runHourlyRuleSweep();
+    }, 1500).unref();
+  }
+
+  app.get('/api/rules/snapshots', (_req, res) => {
+    res.json({
+      ok: true,
+      snapshots: durableState.ruleSnapshotHashes,
+      intervalHours: 1,
+      lastSweepAt: durableState.ruleLastHourlySweepAt,
+      nextSweepAt: durableState.ruleNextHourlySweepAt,
+    });
+  });
+
+  app.post('/api/rules/scan', async (req, res) => {
+    const { firm, sourceUrl, ruleText } = req.body || {};
+    if (!firm) return res.status(400).json({ ok: false, error: 'firm is required.' });
+    const result = await scanSingleFirmRule(String(firm), sourceUrl, ruleText);
+    saveDurableState(durableState);
+    res.json(result);
+  });
+
+  app.post('/api/rules/scan-all', async (req, res) => {
+    const { firms } = req.body || {};
+    const customFirms = Array.isArray(firms)
+      ? firms
+          .filter((f) => f && typeof f.firm === 'string')
+          .map((f) => ({ firm: String(f.firm), sourceUrl: typeof f.sourceUrl === 'string' ? f.sourceUrl : undefined }))
+      : undefined;
+    const sweep = await runHourlyRuleSweep(customFirms);
+    res.json({
+      ok: true,
+      intervalHours: 1,
+      results: sweep.results,
+      snapshots: durableState.ruleSnapshotHashes,
+      lastSweepAt: sweep.lastSweepAt,
+      nextSweepAt: sweep.nextSweepAt,
+    });
+  });
+
+  // Reusable Risk Templates & Multi-Account Bindings (with Mid-Session Lock Enforcement)
+  app.get('/api/risk-templates', (_req, res) => {
+    res.json({
+      ok: true,
+      templates: durableState.riskTemplates,
+      bindings: durableState.accountTemplateBindings,
+      sessionLockStarted: durableState.sessionLockStarted,
+      sessionStartMs: durableState.sessionStartMs,
+    });
+  });
+
+  app.post('/api/risk-templates/save', (req, res) => {
+    const { template, activeAccountIds } = (req.body || {}) as {
+      template?: RiskTemplate;
+      activeAccountIds?: string[];
+    };
+    if (!template || !template.name || !template.id) {
+      return res.status(400).json({ ok: false, error: 'Valid template with id and name is required.' });
+    }
+    const existing = durableState.riskTemplates.find((t) => t.id === template.id);
+    if (existing && existing.lockWhenTradingStarts) {
+      const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
+      const boundIds = Object.values(durableState.accountTemplateBindings)
+        .filter((b) => b.templateId === existing.id)
+        .map((b) => b.accountId);
+      const lockedOnBound =
+        boundIds.length > 0 &&
+        (durableState.sessionLockStarted || boundIds.some((id) => activeSet.has(id)));
+      if (lockedOnBound) {
+        appendServerAuditEntry({
+          category: 'blocked_override',
+          outcome: 'saved',
+          action: 'Blocked Mid-Session Template Edit',
+          reason: `Rejected edit to "${existing.name}" because trading has already started on ${boundIds.length} account(s).`,
+          estimatedSavedUsd: Math.round(existing.dailyLossLimitUsd * 0.5),
+          source: 'cloud_enforcer',
+        });
+        return res.status(423).json({
+          ok: false,
+          error: `Template "${existing.name}" is locked mid-session because trading has started. Clone it or reset the session after flattening to edit.`,
+        });
+      }
+    }
+
+    const sanitized: RiskTemplate = {
+      ...template,
+      id: String(template.id).trim(),
+      name: String(template.name).trim().slice(0, 80),
+      description: String(template.description || '').trim().slice(0, 240),
+      dailyLossLimitUsd: Math.max(50, Number(template.dailyLossLimitUsd) || 500),
+      sessionLossLimitUsd: Math.max(50, Number(template.sessionLossLimitUsd) || 400),
+      dailyProfitTargetUsd:
+        template.dailyProfitTargetUsd && Number(template.dailyProfitTargetUsd) > 0
+          ? Number(template.dailyProfitTargetUsd)
+          : null,
+      perPositionLossLimitUsd:
+        template.perPositionLossLimitUsd && Number(template.perPositionLossLimitUsd) > 0
+          ? Number(template.perPositionLossLimitUsd)
+          : null,
+      perPositionProfitTargetUsd:
+        template.perPositionProfitTargetUsd && Number(template.perPositionProfitTargetUsd) > 0
+          ? Number(template.perPositionProfitTargetUsd)
+          : null,
+      maxTradesPerDay: Math.max(1, Math.round(Number(template.maxTradesPerDay) || 5)),
+      maxContractsPerPosition: Math.max(1, Math.round(Number(template.maxContractsPerPosition) || 1)),
+      maxConsecutiveLosses: Math.max(1, Math.round(Number(template.maxConsecutiveLosses) || 2)),
+      cooldownMinutes: Math.max(1, Math.round(Number(template.cooldownMinutes) || 15)),
+      enforceTradingWindow: Boolean(template.enforceTradingWindow),
+      tradingWindowStartEt: String(template.tradingWindowStartEt || '09:30'),
+      tradingWindowEndEt: String(template.tradingWindowEndEt || '16:00'),
+      symbolPolicy: template.symbolPolicy || 'unrestricted',
+      allowedSymbols: Array.isArray(template.allowedSymbols)
+        ? template.allowedSymbols.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        : [],
+      preventMicroMiniMismatch: Boolean(template.preventMicroMiniMismatch),
+      lockWhenTradingStarts: Boolean(template.lockWhenTradingStarts),
+      updatedAt: new Date().toISOString().slice(0, 19) + 'Z',
+    };
+
+    const idx = durableState.riskTemplates.findIndex((t) => t.id === sanitized.id);
+    if (idx >= 0) {
+      durableState.riskTemplates[idx] = sanitized;
+    } else {
+      durableState.riskTemplates.unshift(sanitized);
+    }
+    appendServerAuditEntry({
+      category: 'template_lock',
+      outcome: 'enforced',
+      action: idx >= 0 ? 'Updated Risk Template' : 'Created Risk Template',
+      reason: `Saved "${sanitized.name}" (Daily $${sanitized.dailyLossLimitUsd} · Session $${sanitized.sessionLossLimitUsd} · Max ${sanitized.maxContractsPerPosition}c · ${sanitized.symbolPolicy}).`,
+      source: 'cloud_enforcer',
+    });
+    saveDurableState(durableState);
+    res.json({ ok: true, template: sanitized, templates: durableState.riskTemplates });
+  });
+
+  app.delete('/api/risk-templates/:id', (req, res) => {
+    const id = req.params.id;
+    const existing = durableState.riskTemplates.find((t) => t.id === id);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Template not found.' });
+    const boundIds = Object.values(durableState.accountTemplateBindings)
+      .filter((b) => b.templateId === id)
+      .map((b) => b.accountId);
+    if (existing.lockWhenTradingStarts && boundIds.length > 0 && durableState.sessionLockStarted) {
+      appendServerAuditEntry({
+        category: 'blocked_override',
+        outcome: 'saved',
+        action: 'Blocked Mid-Session Template Delete',
+        reason: `Blocked deletion of locked template "${existing.name}" on active session.`,
+        estimatedSavedUsd: Math.round(existing.dailyLossLimitUsd * 0.5),
+        source: 'cloud_enforcer',
+      });
+      return res.status(423).json({
+        ok: false,
+        error: `Cannot delete "${existing.name}" while bound to active session accounts.`,
+      });
+    }
+    durableState.riskTemplates = durableState.riskTemplates.filter((t) => t.id !== id);
+    for (const acctId of boundIds) {
+      delete durableState.accountTemplateBindings[acctId];
+    }
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      templates: durableState.riskTemplates,
+      bindings: durableState.accountTemplateBindings,
+    });
+  });
+
+  app.post('/api/risk-templates/apply', (req, res) => {
+    const { templateId, accountIds, activeAccountIds } = (req.body || {}) as {
+      templateId?: string;
+      accountIds?: string[];
+      activeAccountIds?: string[];
+    };
+    const tpl = durableState.riskTemplates.find((t) => t.id === templateId);
+    if (!tpl) return res.status(404).json({ ok: false, error: 'Risk template not found.' });
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Select at least 1 target account.' });
+    }
+
+    const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
+    const appliedAccountIds: string[] = [];
+    const blockedAccountIds: string[] = [];
+    const nowIso = new Date().toISOString().slice(0, 19) + 'Z';
+
+    for (const rawId of accountIds) {
+      const acctId = String(rawId);
+      const currentBinding = durableState.accountTemplateBindings[acctId];
+      const currentTpl = currentBinding
+        ? durableState.riskTemplates.find((t) => t.id === currentBinding.templateId)
+        : undefined;
+      const acctLocked =
+        Boolean(currentTpl?.lockWhenTradingStarts) &&
+        (durableState.sessionLockStarted || activeSet.has(acctId));
+      if (acctLocked) {
+        blockedAccountIds.push(acctId);
+        continue;
+      }
+      durableState.accountTemplateBindings[acctId] = {
+        accountId: acctId,
+        templateId: tpl.id,
+        appliedAt: nowIso,
+      };
+      appliedAccountIds.push(acctId);
+    }
+
+    if (appliedAccountIds.length > 0) {
+      appendServerAuditEntry({
+        category: 'template_lock',
+        outcome: 'enforced',
+        action: `Applied "${tpl.name}" to ${appliedAccountIds.length} account(s)`,
+        reason: `One-click template binding synced to cloud enforcer for ${appliedAccountIds.join(', ')}.`,
+        source: 'cloud_enforcer',
+      });
+    }
+    if (blockedAccountIds.length > 0) {
+      appendServerAuditEntry({
+        category: 'blocked_override',
+        outcome: 'saved',
+        action: 'Blocked Mid-Session Template Swap',
+        reason: `Protected mid-session lock on ${blockedAccountIds.length} active account(s) (${blockedAccountIds.join(', ')}).`,
+        estimatedSavedUsd: Math.round(tpl.dailyLossLimitUsd * 0.4),
+        source: 'cloud_enforcer',
+      });
+    }
+
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      appliedAccountIds,
+      blockedAccountIds,
+      bindings: durableState.accountTemplateBindings,
+    });
+  });
+
+  app.post('/api/risk-templates/unapply', (req, res) => {
+    const { accountIds, activeAccountIds } = (req.body || {}) as {
+      accountIds?: string[];
+      activeAccountIds?: string[];
+    };
+    const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
+    const removedAccountIds: string[] = [];
+    const blockedAccountIds: string[] = [];
+
+    for (const rawId of Array.isArray(accountIds) ? accountIds : []) {
+      const acctId = String(rawId);
+      const currentBinding = durableState.accountTemplateBindings[acctId];
+      const currentTpl = currentBinding
+        ? durableState.riskTemplates.find((t) => t.id === currentBinding.templateId)
+        : undefined;
+      const acctLocked =
+        Boolean(currentTpl?.lockWhenTradingStarts) &&
+        (durableState.sessionLockStarted || activeSet.has(acctId));
+      if (acctLocked) {
+        blockedAccountIds.push(acctId);
+        continue;
+      }
+      delete durableState.accountTemplateBindings[acctId];
+      removedAccountIds.push(acctId);
+    }
+
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      removedAccountIds,
+      blockedAccountIds,
+      bindings: durableState.accountTemplateBindings,
+    });
+  });
+
+  app.post('/api/risk-templates/session-state', (req, res) => {
+    const { locked, resetWindow } = (req.body || {}) as { locked?: boolean; resetWindow?: boolean };
+    durableState.sessionLockStarted = Boolean(locked);
+    if (resetWindow || !locked) {
+      durableState.sessionStartMs = Date.now();
+    }
+    appendServerAuditEntry({
+      category: locked ? 'template_lock' : 'session',
+      outcome: locked ? 'enforced' : 'info',
+      action: locked ? 'Mid-Session Template Lock Engaged' : 'Session Unlocked & Window Reset',
+      reason: locked
+        ? 'Trading activity began — all bound risk templates locked against mid-session edits.'
+        : 'Trading session reset cleanly; risk templates unlocked for reconfiguration.',
+      source: 'cloud_enforcer',
+    });
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      sessionLockStarted: durableState.sessionLockStarted,
+      sessionStartMs: durableState.sessionStartMs,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Append-Only SHA-256 Immutable Audit Log API (No Edit / No Delete Routes)
+  // -------------------------------------------------------------------------
+  app.get('/api/audit-log', (_req, res) => {
+    const verify = verifyServerAuditChain();
+    const entries = [...durableState.immutableAuditLog].reverse();
+    const blockedOverrides = durableState.immutableAuditLog.filter(
+      (e) => e.category === 'blocked_override' || e.outcome === 'saved'
+    );
+    const totalSavedUsd = blockedOverrides.reduce((s, e) => s + (e.estimatedSavedUsd || 0), 0);
+    res.json({
+      ok: true,
+      entries,
+      totalCount: durableState.immutableAuditLog.length,
+      blockedOverridesCount: blockedOverrides.length,
+      totalSavedUsd: Math.round(totalSavedUsd * 100) / 100,
+      headHash: verify.headHash,
+      chainValid: verify.valid,
+      brokenIndex: verify.brokenIndex,
+    });
+  });
+
+  app.post('/api/audit-log', (req, res) => {
+    const {
+      category,
+      outcome,
+      action,
+      reason,
+      accountName,
+      firm,
+      symbol,
+      side,
+      qty,
+      estimatedSavedUsd,
+      latencyUs,
+      source,
+    } = req.body || {};
+
+    if (!action || !reason) {
+      return res.status(400).json({ ok: false, error: 'action and reason are required.' });
+    }
+    const validCategories = new Set<ImmutableAuditCategory>([
+      'session',
+      'order',
+      'blocked_override',
+      'flatten',
+      'template_lock',
+      'rule_change',
+      'cloud_enforcer',
+      'system',
+    ]);
+    const validOutcomes = new Set<ImmutableAuditOutcome>(['saved', 'executed', 'blocked', 'enforced', 'info']);
+    const validSources = new Set<ImmutableAuditEntry['source']>([
+      'client_gate',
+      'cloud_enforcer',
+      'server_watchdog',
+      'rule_watcher',
+      'broker_adapter',
+    ]);
+
+    const entry = appendServerAuditEntry({
+      category: validCategories.has(category) ? category : 'system',
+      outcome: validOutcomes.has(outcome) ? outcome : 'info',
+      action: String(action),
+      reason: String(reason),
+      accountName: accountName ? String(accountName) : undefined,
+      firm: firm ? String(firm) : undefined,
+      symbol: symbol ? String(symbol) : undefined,
+      side: side === 'buy' || side === 'sell' ? side : undefined,
+      qty: typeof qty === 'number' ? qty : undefined,
+      estimatedSavedUsd: typeof estimatedSavedUsd === 'number' ? estimatedSavedUsd : undefined,
+      latencyUs: typeof latencyUs === 'number' ? latencyUs : undefined,
+      source: validSources.has(source) ? source : 'client_gate',
+    });
+
+    res.json({
+      ok: true,
+      entry,
+      headHash: durableState.immutableAuditHeadHash,
+      totalCount: durableState.immutableAuditLog.length,
+    });
+  });
+
+  app.get('/api/audit-log/verify', (_req, res) => {
+    const verify = verifyServerAuditChain();
+    res.json({
+      ok: true,
+      valid: verify.valid,
+      brokenIndex: verify.brokenIndex,
+      headHash: verify.headHash,
+      count: durableState.immutableAuditLog.length,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Cloud-Independent Enforcement Daemon API
+  // -------------------------------------------------------------------------
+  app.get('/api/cloud-enforcer/status', (_req, res) => {
+    res.json({
+      ok: true,
+      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
+      desktopTerminalConnected: durableState.desktopTerminalConnected,
+      watchdogArmed: watchdogState.armed,
+      watchdogGraceSec: watchdogState.graceSec,
+      watchdogAgeMs: Date.now() - watchdogState.lastHeartbeatMs,
+      brokerMode: brokerSession.mode,
+      brokerTransport: brokerSession.transport,
+      boundAccountsCount: accountBindings.size,
+      syncedAccountsCount: syncedCloudAccounts.size,
+      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
+      lastSweepAt: durableState.cloudEnforcerLastSweepAt,
+      lastMarketPrice: marketState.price,
+      events: durableState.cloudEnforcerEvents,
+    });
+  });
+
+  app.post('/api/cloud-enforcer/sync', (req, res) => {
+    const { accounts, cloudEnforcerEnabled } = (req.body || {}) as {
+      accounts?: Array<{
+        id: string;
+        accountName: string;
+        firm: string;
+        broker: string;
+        symbol: string;
+        position: number;
+        avgPrice: number;
+        pointValue: number;
+        rules: { dailyLossLimit: number; maxDrawdown: number };
+        state: { balance: number; equity: number; dayStartBalance: number; peakEquity: number };
+        safetyPct: number;
+        status: string;
+      }>;
+      cloudEnforcerEnabled?: boolean;
+    };
+    if (typeof cloudEnforcerEnabled === 'boolean') {
+      durableState.cloudEnforcerEnabled = cloudEnforcerEnabled;
+      saveDurableState(durableState);
+    }
+    if (Array.isArray(accounts)) {
+      syncedCloudAccounts.clear();
+      for (const a of accounts) {
+        if (!a || !a.id) continue;
+        syncedCloudAccounts.set(String(a.id), {
+          id: String(a.id),
+          accountName: String(a.accountName || a.id),
+          firm: String(a.firm || 'Prop Firm'),
+          broker: String(a.broker || 'Simulated'),
+          symbol: String(a.symbol || 'NQ'),
+          position: Number(a.position || 0),
+          avgPrice: Number(a.avgPrice || marketState.price),
+          pointValue: Number(a.pointValue || 20),
+          balance: Number(a.state?.balance || 50000),
+          equity: Number(a.state?.equity || 50000),
+          dayStartBalance: Number(a.state?.dayStartBalance || 50000),
+          peakEquity: Number(a.state?.peakEquity || 50000),
+          dailyLossLimit: Number(a.rules?.dailyLossLimit || 1000),
+          maxDrawdown: Number(a.rules?.maxDrawdown || 2000),
+          safetyPct: Number(a.safetyPct || 0.85),
+          status: String(a.status || 'protected'),
+        });
+      }
+    }
+    res.json({
+      ok: true,
+      syncedAccountsCount: syncedCloudAccounts.size,
+      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
+    });
+  });
+
+  app.post('/api/cloud-enforcer/simulate-terminal-close', async (req, res) => {
+    const { terminalName = 'NinjaTrader 8', connected } = (req.body || {}) as {
+      terminalName?: string;
+      connected?: boolean;
+    };
+    const nextConnected = typeof connected === 'boolean' ? connected : !durableState.desktopTerminalConnected;
+    durableState.desktopTerminalConnected = nextConnected;
+
+    const events = await runCloudIndependentRiskSweep(true);
+    const label = !nextConnected ? `Desktop Terminal Closed (${terminalName})` : `Desktop Terminal Reconnected (${terminalName})`;
+    const detail = !nextConnected
+      ? `${terminalName} closed locally. ProGuard Cloud Enforcer remains ACTIVE on cloud servers — ${syncedCloudAccounts.size} account(s) still guarded against broker sessions.`
+      : `${terminalName} reconnected. Cloud-Independent Enforcement maintained uninterrupted server coverage.`;
+
+    const ev: PersistedCloudEnforcerEvent = {
+      id: `ce-term-${Date.now()}`,
+      ts: new Date().toISOString(),
+      accountId: 'CLOUD',
+      accountName: terminalName,
+      trigger: label,
+      detail,
+      savedUsd: !nextConnected ? 250 : 0,
+      terminalWasOffline: !nextConnected,
+    };
+    durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+    appendServerAuditEntry({
+      category: 'cloud_enforcer',
+      outcome: !nextConnected ? 'saved' : 'info',
+      action: label,
+      reason: detail,
+      estimatedSavedUsd: !nextConnected ? 250 : undefined,
+      source: 'cloud_enforcer',
+    });
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      desktopTerminalConnected: durableState.desktopTerminalConnected,
+      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
+      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
+      events: durableState.cloudEnforcerEvents,
+      sweepResults: events,
+    });
+  });
+
+  app.post('/api/cloud-enforcer/enforce-now', async (_req, res) => {
+    const events = await runCloudIndependentRiskSweep(true);
+    res.json({
+      ok: true,
+      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
+      lastSweepAt: durableState.cloudEnforcerLastSweepAt,
+      events: durableState.cloudEnforcerEvents,
+      triggeredCount: events.length,
+    });
+  });
+
+  // Multi-Channel Alert Configuration & Dispatch (Webhook, Telegram, Twilio SMS/Voice)
+  app.get('/api/alerts/config', (_req, res) => {
+    res.json({
+      ok: true,
+      webhookConfigured: Boolean(durableState.alertChannels.webhookUrl),
+      telegramConfigured: Boolean(durableState.alertChannels.telegramBotToken && durableState.alertChannels.telegramChatId),
+      smsPhoneNumber: durableState.alertChannels.smsPhoneNumber,
+      twilioEnvReady: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER),
+    });
+  });
+
+  app.post('/api/alerts/config', (req, res) => {
+    const { webhookUrl, telegramBotToken, telegramChatId, smsPhoneNumber, enableTwilioVoice } = req.body || {};
+    if (typeof webhookUrl === 'string') durableState.alertChannels.webhookUrl = webhookUrl.trim();
+    if (typeof telegramBotToken === 'string') durableState.alertChannels.telegramBotToken = telegramBotToken.trim();
+    if (typeof telegramChatId === 'string') durableState.alertChannels.telegramChatId = telegramChatId.trim();
+    if (typeof smsPhoneNumber === 'string') durableState.alertChannels.smsPhoneNumber = smsPhoneNumber.trim();
+    if (typeof enableTwilioVoice === 'boolean') durableState.alertChannels.enableTwilioVoice = enableTwilioVoice;
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      configured: Boolean(durableState.alertChannels.webhookUrl),
+      telegramConfigured: Boolean(durableState.alertChannels.telegramBotToken && durableState.alertChannels.telegramChatId),
+      smsConfigured: Boolean(durableState.alertChannels.smsPhoneNumber),
+    });
+  });
+
+  app.post('/api/alerts/dispatch', async (req, res) => {
+    const { severity, accountName, message, escalationStage } = req.body || {};
+    const text = `[ProGuard ${String(severity || 'ALERT').toUpperCase()}] ${accountName || ''}: ${message || ''}`;
+    const results: Record<string, boolean> = {};
+
+    if (durableState.alertChannels.webhookUrl) {
+      try {
+        const r = await fetch(durableState.alertChannels.webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: text, severity, accountName, message, ts: new Date().toISOString() }),
+        });
+        results.webhook = r.ok;
+      } catch {
+        results.webhook = false;
+      }
+    }
+
+    if (durableState.alertChannels.telegramBotToken && durableState.alertChannels.telegramChatId) {
+      try {
+        const r = await fetch(
+          `https://api.telegram.org/bot${durableState.alertChannels.telegramBotToken}/sendMessage`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: durableState.alertChannels.telegramChatId, text }),
+          }
+        );
+        results.telegram = r.ok;
+      } catch {
+        results.telegram = false;
+      }
+    }
+
+    const twSid = process.env.TWILIO_ACCOUNT_SID;
+    const twTok = process.env.TWILIO_AUTH_TOKEN;
+    const twFrom = process.env.TWILIO_FROM_NUMBER;
+    if (
+      twSid &&
+      twTok &&
+      twFrom &&
+      durableState.alertChannels.smsPhoneNumber &&
+      (escalationStage === 'sms' || escalationStage === 'call' || severity === 'critical')
+    ) {
+      try {
+        const authHdr = 'Basic ' + Buffer.from(`${twSid}:${twTok}`).toString('base64');
+        const params = new URLSearchParams({
+          To: durableState.alertChannels.smsPhoneNumber,
+          From: twFrom,
+          Body: text.slice(0, 320),
+        });
+        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Messages.json`, {
+          method: 'POST',
+          headers: { Authorization: authHdr, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        results.twilioSms = r.ok;
+      } catch {
+        results.twilioSms = false;
+      }
+    }
+
+    const anySent = Object.values(results).some(Boolean);
+    res.json({ ok: true, delivered: anySent, channels: results });
+  });
+
+  // Billing Checkout & Session Fulfillment (#33)
+  app.post('/api/billing/checkout', async (req, res) => {
+    const { planTier, billingCycle, email } = req.body || {};
+    if (planTier === 'free') {
+      return res.json({ ok: true, mode: 'free_tier', activated: true, planTier: 'free', billingCycle: 'monthly' });
+    }
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeKey) {
+      return res.json({
+        ok: true,
+        mode: 'local_plan_preview',
+        activated: true,
+        planTier,
+        billingCycle,
+        message: 'Plan tier quota activated immediately. Add STRIPE_SECRET_KEY to enable live Stripe card checkout.',
+      });
+    }
+    const unitAmounts: Record<string, number> = {
+      starter_monthly: 2900,
+      starter_annual: 28800,
+      funded_pro_monthly: 7900,
+      funded_pro_annual: 76800,
+      desk_monthly: 14900,
+      desk_annual: 142800,
+    };
+    const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
+    const key = `${planTier}_${cycle}`;
+    const amount = unitAmounts[key] || 7900;
+    try {
+      const appUrl = process.env.APP_URL || 'http://localhost:3000';
+      const params = new URLSearchParams({
+        mode: 'subscription',
+        success_url: `${appUrl}?billing=success&tier=${encodeURIComponent(String(planTier))}&cycle=${cycle}&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${appUrl}?billing=cancel`,
+        'line_items[0][price_data][currency]': 'usd',
+        'line_items[0][price_data][product_data][name]': `ProGuard ${String(planTier).replace('_', ' ')}`,
+        'line_items[0][price_data][unit_amount]': String(amount),
+        'line_items[0][price_data][recurring][interval]': cycle === 'annual' ? 'year' : 'month',
+        'line_items[0][quantity]': '1',
+      });
+      if (email) params.set('customer_email', String(email));
+      const resp = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${stripeKey}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+      const session = (await resp.json()) as { url?: string; error?: { message?: string } };
+      if (!resp.ok || !session.url) {
+        return res.status(400).json({ ok: false, error: session.error?.message || 'Stripe checkout creation failed' });
+      }
+      res.json({ ok: true, mode: 'stripe', checkoutUrl: session.url });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Stripe request failed' });
+    }
+  });
+
+  app.post('/api/billing/verify-session', async (req, res) => {
+    const { sessionId, tier, cycle } = req.body || {};
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeKey || !sessionId) {
+      return res.json({ ok: true, paid: true, planTier: tier || 'funded_pro', billingCycle: cycle === 'annual' ? 'annual' : 'monthly' });
+    }
+    try {
+      const resp = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(String(sessionId))}`, {
+        headers: { Authorization: `Bearer ${stripeKey}` },
+      });
+      const data = (await resp.json()) as { payment_status?: string; status?: string };
+      const paid = data.payment_status === 'paid' || data.status === 'complete';
+      res.json({ ok: true, paid, planTier: tier || 'funded_pro', billingCycle: cycle === 'annual' ? 'annual' : 'monthly' });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Stripe verification failed' });
+    }
+  });
+
+  // 5-Step Multi-Broker Adapter Conformance Suite (supports ALL 8 adapters)
+  app.post('/api/brokers/conformance', async (req, res) => {
+    const requestedMode = (req.body?.mode || brokerSession.mode) as ExtendedBrokerKind;
+    const steps: Array<{ step: string; passed: boolean; detail: string; us: number }> = [];
+
+    if (requestedMode === 'Rithmic') {
+      const probe = new RithmicBrokerAdapter();
+      await probe.connect(
+        {
+          environment: 'RithmicPaper',
+          systemName: 'Rithmic Paper Trading',
+          fcmId: 'Rithmic',
+          ibId: 'ProGuard',
+          accountSpec: brokerSession.accountSpec,
+          accountId: String(brokerSession.accountId),
+        },
+        'conformance-probe'
+      );
+
+      const t1 = process.hrtime.bigint();
+      steps.push({
+        step: '1. Starts flat (Rithmic)',
+        passed: probe.position('NQ') === 0,
+        detail: `Initial NQ position = ${probe.position('NQ')}`,
+        us: Math.round((Number(process.hrtime.bigint() - t1) / 1000) * 10) / 10,
+      });
+      const r2 = await probe.placeOrder({ orderId: 'rith-conf-1', symbol: 'NQ', side: 'buy', qty: 2 });
+      steps.push({
+        step: '2. Buy 2 contracts (24B binary frame)',
+        passed: r2.accepted && r2.position === 2,
+        detail: `Frame ${r2.binaryFrameHex.slice(0, 16)}... · Pos = ${r2.position}`,
+        us: r2.latencyUs,
+      });
+      const r3 = await probe.placeOrder({ orderId: 'rith-conf-1', symbol: 'NQ', side: 'buy', qty: 2 });
+      steps.push({
+        step: '3. Idempotent retry ignored',
+        passed: !r3.accepted && r3.deduplicated && r3.position === 2,
+        detail: `Deduplicated=${r3.deduplicated}; pos stayed ${r3.position}`,
+        us: r3.latencyUs,
+      });
+      const r4 = await probe.placeOrder({ orderId: 'rith-conf-2', symbol: 'NQ', side: 'sell', qty: 1 });
+      steps.push({
+        step: '4. Sell 1 partial exit',
+        passed: r4.accepted && r4.position === 1,
+        detail: `Position after sell = ${r4.position}`,
+        us: r4.latencyUs,
+      });
+      const r5 = await probe.flattenAll();
+      steps.push({
+        step: '5. Concurrent Rithmic flatten to zero',
+        passed: probe.position('NQ') === 0,
+        detail: `Flattened ${r5.flattenedSymbols} symbol(s) · Frame ${r5.binaryFrameHex.slice(0, 16)}...`,
+        us: r5.latencyUs,
+      });
+      steps.forEach((st) => recordLatencyUs(st.us));
+      return res.json({ allPassed: steps.every((s) => s.passed), adapterMode: requestedMode, steps });
+    }
+
+    if (requestedMode !== 'Simulated') {
+      const probe = createBrokerAdapter(requestedMode);
+      const t1 = process.hrtime.bigint();
+      steps.push({
+        step: `1. Starts flat (${requestedMode})`,
+        passed: probe.position('NQ') === 0,
+        detail: `Initial NQ position = ${probe.position('NQ')}`,
+        us: Math.round((Number(process.hrtime.bigint() - t1) / 1000) * 10) / 10,
+      });
+      const r2 = await probe.placeOrder({ orderId: `${requestedMode}-c1`, symbol: 'NQ', side: 'buy', qty: 2, accountSpec: 'CONF' });
+      steps.push({
+        step: '2. Buy 2 entry frame',
+        passed: r2.ok && probe.position('NQ') === 2,
+        detail: `${r2.protocolFramePreview} · ${r2.detail}`,
+        us: r2.latencyUs,
+      });
+      const r3 = await probe.placeOrder({ orderId: `${requestedMode}-c1`, symbol: 'NQ', side: 'buy', qty: 2, accountSpec: 'CONF' });
+      steps.push({
+        step: '3. Idempotent retry blocked',
+        passed: Boolean(r3.deduplicated) && probe.position('NQ') === 2,
+        detail: `${r3.protocolFramePreview} · pos=${probe.position('NQ')}`,
+        us: r3.latencyUs,
+      });
+      const r4 = await probe.placeOrder({ orderId: `${requestedMode}-c2`, symbol: 'NQ', side: 'sell', qty: 1, accountSpec: 'CONF' });
+      steps.push({
+        step: '4. Partial exit (-1)',
+        passed: r4.ok && probe.position('NQ') === 1,
+        detail: `${r4.protocolFramePreview} · ${r4.detail}`,
+        us: r4.latencyUs,
+      });
+      const r5 = await probe.flattenAll('CONF', 101);
+      steps.push({
+        step: `5. ${requestedMode} Flatten-All`,
+        passed: r5.ok && probe.position('NQ') === 0,
+        detail: `${r5.protocolFramePreview} · ${r5.detail}`,
+        us: r5.latencyUs,
+      });
+      steps.forEach((st) => recordLatencyUs(st.us));
+      return res.json({ allPassed: steps.every((s) => s.passed), adapterMode: requestedMode, steps });
+    }
+
+    const adapter = new SimulatedAdapter();
+    const runStep = (step: string, fn: () => { passed: boolean; detail: string }) => {
+      const t0 = process.hrtime.bigint();
+      const out = fn();
+      const us = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
+      recordLatencyUs(us);
+      steps.push({ step, ...out, us });
+    };
+
+    runStep('1. Starts flat', () => ({ passed: adapter.position('NQ') === 0, detail: `Initial NQ position = ${adapter.position('NQ')}` }));
+    runStep('2. Buy 2 contracts', () => {
+      adapter.place('NQ', 'buy', 2, 'conf-id-1');
+      return { passed: adapter.position('NQ') === 2, detail: `Position after buy = ${adapter.position('NQ')}` };
+    });
+    runStep('3. Idempotent retry ignored', () => {
+      const retryAccepted = adapter.place('NQ', 'buy', 2, 'conf-id-1');
+      return { passed: retryAccepted === false && adapter.position('NQ') === 2, detail: `Retry=${retryAccepted}; pos=${adapter.position('NQ')}` };
+    });
+    runStep('4. Sell 1 partial exit', () => {
+      adapter.place('NQ', 'sell', 1, 'conf-id-2');
+      return { passed: adapter.position('NQ') === 1, detail: `Position after sell = ${adapter.position('NQ')}` };
+    });
+    runStep('5. Parallel flatten to zero', () => {
+      adapter.flatten();
+      return { passed: adapter.position('NQ') === 0, detail: `Position after flatten = ${adapter.position('NQ')}` };
+    });
+
+    res.json({ allPassed: steps.every((s) => s.passed), adapterMode: brokerSession.mode, steps });
+  });
+
+  // Security & Encryption Audit Diagnostics
+  app.get('/api/security/audit', (_req, res) => {
+    const probe = 'proguard-aes-gcm-probe-' + Date.now();
+    const enc = encryptSecret(probe);
+    const dec = decryptSecret(enc);
+    res.json({
+      aes256GcmVerified: dec === probe,
+      cipherSampleIv: enc.iv,
+      hmacWebhookEnabled: true,
+      brokerMode: brokerSession.mode,
+      brokerTransport: brokerSession.transport,
+      boundAccountsCount: accountBindings.size,
+      tokenEncryptedInVault: Boolean(brokerSession.encryptedToken),
+      rithmic: rithmicAdapter.telemetry(),
+      watchdog: {
+        ...watchdogState,
+        ageMs: Date.now() - watchdogState.lastHeartbeatMs,
+        events: durableState.watchdogEvents,
+      },
+      latency: getLatencyReport(),
+    });
+  });
+
+  // Gemini AI Rule-Change Reviewer
+  app.post('/api/ai/review-rules', async (req, res) => {
+    const { firm, added, removed } = req.body || {};
+    if (!firm || (!Array.isArray(added) && !Array.isArray(removed))) {
+      return res.status(400).json({ error: 'Provide firm, added[], and removed[] diff lines.' });
+    }
+    try {
+      const ai = getGeminiClient();
+      const prompt =
+        'A prop firm rules page changed. Help a human reviewer. For each change output a JSON array of objects with {field, old, new, quote, confidence}. ' +
+        'Quote the exact line you rely on. If a line is unclear write UNCERTAIN. Never invent numbers.\n' +
+        `FIRM: ${firm}\nREMOVED:\n${(removed || []).join('\n')}\nADDED:\n${(added || []).join('\n')}`;
+
+      const response = await generateContentWithFallback(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  field: { type: Type.STRING, description: 'Rule field name such as maxContracts, copierPolicy, dailyLossLimit, or UNCERTAIN' },
+                  old: { type: Type.STRING, description: 'Previous rule value or UNCERTAIN' },
+                  new: { type: Type.STRING, description: 'New rule value or UNCERTAIN' },
+                  quote: { type: Type.STRING, description: 'Exact verbatim line from the diff' },
+                  confidence: { type: Type.STRING, description: 'high | medium | UNCERTAIN' },
+                },
+                required: ['field', 'old', 'new', 'quote', 'confidence'],
+              },
+            },
+          },
+        },
+        'review-rules'
+      );
+      const parsed = JSON.parse((response.text ?? '[]').trim());
+      res.json({ ok: true, firm, extracted: parsed });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Gemini review-rules error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // Gemini AI Weekly Trading Performance Coach
+  app.post('/api/ai/weekly-coach', async (req, res) => {
+    const { analysis } = req.body || {};
+    if (!analysis) {
+      return res.status(400).json({ error: 'Journal analysis payload is required.' });
+    }
+    try {
+      const ai = getGeminiClient();
+      const prompt =
+        'You are a quantitative prop-firm trading performance coach. Using ONLY the provided JSON metrics, ' +
+        'deliver a crisp structured review: (1) 3 habits costing the most money, (2) 2 things working best, ' +
+        'and (3) 1 concrete numerical rule for next week. Reference exact setups, hours, and dollar figures.\n' +
+        `DATA: ${JSON.stringify(analysis)}`;
+
+      const response = await generateContentWithFallback(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                costlyHabits: { type: Type.ARRAY, items: { type: Type.STRING } },
+                workingBest: { type: Type.ARRAY, items: { type: Type.STRING } },
+                nextWeekRule: { type: Type.STRING },
+              },
+              required: ['costlyHabits', 'workingBest', 'nextWeekRule'],
+            },
+          },
+        },
+        'weekly-coach'
+      );
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      res.json({ ok: true, coaching: parsed });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Gemini weekly-coach error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // Gemini AI Interactive Trading Copilot (natural-language Q&A over live portfolio & ledger)
+  app.post('/api/ai/copilot', async (req, res) => {
+    const { question, context } = req.body || {};
+    if (!question || typeof question !== 'string' || !question.trim()) {
+      return res.status(400).json({ ok: false, error: 'A question is required for the AI Copilot.' });
+    }
+    try {
+      const ai = getGeminiClient();
+      const prompt = [
+        'LIVE PORTFOLIO & LEDGER CONTEXT:',
+        JSON.stringify(context || {}, null, 2),
+        '',
+        `TRADER QUESTION: ${question.trim()}`,
+      ].join('\n');
+
+      const response = await generateContentWithFallback(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are ProGuard AI Copilot, an institutional prop-firm risk manager and quantitative trading coach. Answer ONLY using exact figures, symbols, accounts, setups, and rules from the provided LIVE PORTFOLIO & LEDGER CONTEXT. Be direct, actionable, and concise.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                answer: {
+                  type: Type.STRING,
+                  description: 'Direct, concrete answer citing exact numbers from the trader accounts and ledger.',
+                },
+                citedMetrics: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: '2 to 4 exact data points referenced (e.g., "Apex PA #1: 38% DD used").',
+                },
+                recommendedAction: {
+                  type: Type.STRING,
+                  description: 'Single concrete action the trader should execute next.',
+                },
+                riskStatus: {
+                  type: Type.STRING,
+                  description: 'One of: safe, caution, critical',
+                },
+              },
+              required: ['answer', 'citedMetrics', 'recommendedAction', 'riskStatus'],
+            },
+          },
+        },
+        'copilot'
+      );
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      res.json({ ok: true, reply: parsed });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Gemini copilot error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // Gemini Audio Transcription for AI Copilot Voice Input
+  app.post('/api/ai/transcribe', async (req, res) => {
+    const { audioBase64, mimeType } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      return res.status(400).json({ ok: false, error: 'audioBase64 is required for voice transcription.' });
+    }
+    try {
+      const ai = getGeminiClient();
+      const cleanBase64 = audioBase64.includes(',') ? audioBase64.split(',').pop() || '' : audioBase64;
+      const safeMime =
+        typeof mimeType === 'string' && mimeType.startsWith('audio/')
+          ? mimeType.split(';')[0]
+          : 'audio/webm';
+
+      const audioPart = {
+        inlineData: {
+          mimeType: safeMime,
+          data: cleanBase64,
+        },
+      };
+
+      let response;
+      try {
+        response = await callGeminiWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  audioPart,
+                  {
+                    text: 'Transcribe the spoken trading question or command accurately into plain English text. Return only the transcribed text.',
+                  },
+                ],
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 600, label: 'transcribe:gemini-3.5-transcribe' }
+        );
+      } catch {
+        response = await generateContentWithFallback(
+          ai,
+          {
+            contents: {
+              parts: [
+                audioPart,
+                {
+                  text: 'Transcribe the spoken trading question or command accurately into plain English text. Return only the transcribed text.',
+                },
+              ],
+            },
+          },
+          'transcribe:fallback'
+        );
+      }
+
+      const transcript = (response.text ?? '').trim();
+      if (!transcript) {
+        return res.status(422).json({ ok: false, error: 'Could not detect clear speech in the audio recording.' });
+      }
+      res.json({ ok: true, transcript });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Gemini transcribe error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // Gemini Text-to-Speech for AI Copilot Spoken Replies
+  app.post('/api/ai/speak', async (req, res) => {
+    const { text, voiceName } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ ok: false, error: 'text is required for voice synthesis.' });
+    }
+    try {
+      const allowedVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
+      const selectedVoice = typeof voiceName === 'string' && allowedVoices.has(voiceName) ? voiceName : 'Kore';
+      const spokenInput = text.trim().slice(0, 1400);
+
+      let response;
+      try {
+        const aiAlpha = getGeminiClient('v1alpha');
+        response = await callGeminiWithRetry(
+          () =>
+            aiAlpha.models.generateContent({
+              model: 'gemini-3.8-flash-lite-tts',
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: spokenInput,
+                      speechMetadata: {
+                        style: 'Clear, calm, institutional trading desk risk analyst',
+                      },
+                    },
+                  ],
+                },
+              ],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: selectedVoice },
+                  },
+                },
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 600, label: 'speak:v1alpha' }
+        );
+      } catch {
+        const aiBeta = getGeminiClient('v1beta');
+        response = await callGeminiWithRetry(
+          () =>
+            aiBeta.models.generateContent({
+              model: 'gemini-3.8-flash-lite-tts',
+              contents: [{ role: 'user', parts: [{ text: spokenInput }] }],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: selectedVoice },
+                  },
+                },
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 600, label: 'speak:v1beta' }
+        );
+      }
+
+      const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!audioBase64) {
+        return res.status(502).json({ ok: false, error: 'Voice synthesis returned empty audio.' });
+      }
+      res.json({ ok: true, audioBase64, mimeType: 'audio/wav' });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Gemini speak error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4b. 20-Agent AI Organization & 24/7 Autonomous Autopilot Engine
+  // ---------------------------------------------------------------------------
+  function buildRuntimeAgentContext(overrideWorkspace?: Record<string, unknown>): RuntimeContextSnapshot {
+    if (overrideWorkspace && Object.keys(overrideWorkspace).length > 0) {
+      durableState.agentTeam.lastWorkspaceSnapshot = overrideWorkspace;
+      saveDurableState(durableState);
+    }
+    const openTickets = durableState.supportTickets.filter((t) => t.status !== 'Resolved');
+    return {
+      watchdogArmed: watchdogState.armed,
+      watchdogGraceSec: watchdogState.graceSec,
+      watchdogAgeMs: Date.now() - watchdogState.lastHeartbeatMs,
+      watchdogEventsCount: durableState.watchdogEvents.length,
+      activeBrokerMode: brokerSession.mode,
+      activeBrokerTransport: brokerSession.transport,
+      boundAccountsCount: accountBindings.size,
+      openTicketsCount: openTickets.length,
+      openTicketsSample: openTickets.slice(0, 5).map((t) => ({
+        id: t.id,
+        subject: t.subject,
+        category: t.category,
+        priority: t.priority,
+        status: t.status,
+      })),
+      communityPostsCount: durableState.communityPosts.length,
+      mentorCohortCount: durableState.mentorCohort.length,
+      workspaceSnapshot: durableState.agentTeam.lastWorkspaceSnapshot || {},
+    };
+  }
+
+  function recordAgentSuccess(deliverable: ReturnType<typeof Object> & { agentId: string; summary: string; createdAt: string }) {
+    const prev = durableState.agentTeam.agentStates[deliverable.agentId];
+    durableState.agentTeam.agentStates[deliverable.agentId] = {
+      agentId: deliverable.agentId,
+      status: 'completed',
+      tasksCompleted: (prev?.tasksCompleted || 0) + 1,
+      lastRunAt: deliverable.createdAt,
+      lastHeadline: deliverable.summary.slice(0, 140),
+    };
+  }
+
+  function recordAgentError(agentId: string, errMsg: string) {
+    const prev = durableState.agentTeam.agentStates[agentId];
+    durableState.agentTeam.agentStates[agentId] = {
+      agentId,
+      status: 'error',
+      tasksCompleted: prev?.tasksCompleted || 0,
+      lastRunAt: prev?.lastRunAt || null,
+      lastHeadline: prev?.lastHeadline || 'Last run encountered an error',
+      lastError: errMsg,
+    };
+  }
+
+  const AUTOPILOT_ROTATION = ['ceo', 'cfo', 'principal-architect', 'app-designer', 'devops-watchdog-sre', 'cmo-growth'];
+  let autopilotCursor = 0;
+
+  async function runOvernightAutopilotTick(forceAi = false): Promise<{
+    audit: ReturnType<typeof buildDeterministicHealthScan>;
+    aiDeliverable?: unknown;
+    aiError?: string;
+  }> {
+    const ctx = buildRuntimeAgentContext();
+    const audit = buildDeterministicHealthScan(ctx);
+    durableState.agentTeam.lastAutopilotRunAt = new Date().toISOString();
+    durableState.agentTeam.lastSystemAuditSummary = audit.headline;
+
+    let aiDeliverable: unknown;
+    let aiError: string | undefined;
+
+    if ((durableState.agentTeam.autopilotUseAi || forceAi) && process.env.GEMINI_API_KEY) {
+      const targetId = AUTOPILOT_ROTATION[autopilotCursor % AUTOPILOT_ROTATION.length];
+      autopilotCursor += 1;
+      const agentDef = getAgentDefinition(targetId) || AI_TEAM_ROSTER[0];
+      try {
+        const ai = getGeminiClient();
+        const deliv = await executeSingleAgentWithGemini({
+          ai,
+          agent: agentDef,
+          prompt: `Overnight Scheduled Audit: ${agentDef.overnightMandate}`,
+          trigger: 'autopilot',
+          runtimeContext: ctx,
+        });
+        durableState.agentTeam.reports = [deliv, ...durableState.agentTeam.reports].slice(0, 60);
+        recordAgentSuccess(deliv);
+        aiDeliverable = deliv;
+      } catch (err) {
+        const info = extractGeminiErrorInfo(err);
+        aiError = info.message;
+        recordAgentError(agentDef.id, aiError);
+      }
+    }
+
+    saveDurableState(durableState);
+    return { audit, aiDeliverable, aiError };
+  }
+
+  const autopilotLoop = setInterval(() => {
+    if (!durableState.agentTeam.autopilotEnabled) return;
+    const lastMs = durableState.agentTeam.lastAutopilotRunAt
+      ? Date.parse(durableState.agentTeam.lastAutopilotRunAt)
+      : 0;
+    const intervalMs = (durableState.agentTeam.autopilotIntervalMin || 15) * 60_000;
+    if (Date.now() - lastMs >= intervalMs) {
+      void runOvernightAutopilotTick(false);
+    }
+  }, 30_000);
+  autopilotLoop.unref();
+
+  app.get('/api/agents/state', (_req, res) => {
+    const ctx = buildRuntimeAgentContext();
+    const healthScan = buildDeterministicHealthScan(ctx);
+    const lastMs = durableState.agentTeam.lastAutopilotRunAt
+      ? Date.parse(durableState.agentTeam.lastAutopilotRunAt)
+      : null;
+    const intervalMs = (durableState.agentTeam.autopilotIntervalMin || 15) * 60_000;
+    const nextRunIso = lastMs ? new Date(lastMs + intervalMs).toISOString() : new Date(Date.now() + intervalMs).toISOString();
+
+    res.json({
+      ok: true,
+      roster: AI_TEAM_ROSTER,
+      autopilotEnabled: durableState.agentTeam.autopilotEnabled,
+      autopilotIntervalMin: durableState.agentTeam.autopilotIntervalMin,
+      autopilotUseAi: durableState.agentTeam.autopilotUseAi,
+      lastAutopilotRunAt: durableState.agentTeam.lastAutopilotRunAt,
+      nextScheduledRunAt: nextRunIso,
+      lastSystemAuditSummary: durableState.agentTeam.lastSystemAuditSummary,
+      healthScan,
+      agentStates: durableState.agentTeam.agentStates,
+      reports: durableState.agentTeam.reports,
+      meetings: durableState.agentTeam.meetings,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
+  app.post('/api/agents/autopilot', (req, res) => {
+    const { autopilotEnabled, autopilotIntervalMin, autopilotUseAi, workspaceSnapshot } = req.body || {};
+    if (typeof autopilotEnabled === 'boolean') {
+      durableState.agentTeam.autopilotEnabled = autopilotEnabled;
+    }
+    if (
+      autopilotIntervalMin === 5 ||
+      autopilotIntervalMin === 15 ||
+      autopilotIntervalMin === 30 ||
+      autopilotIntervalMin === 60
+    ) {
+      durableState.agentTeam.autopilotIntervalMin = autopilotIntervalMin;
+    }
+    if (typeof autopilotUseAi === 'boolean') {
+      durableState.agentTeam.autopilotUseAi = autopilotUseAi;
+    }
+    const ctx = buildRuntimeAgentContext(workspaceSnapshot);
+    const healthScan = buildDeterministicHealthScan(ctx);
+    durableState.agentTeam.lastSystemAuditSummary = healthScan.headline;
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      autopilotEnabled: durableState.agentTeam.autopilotEnabled,
+      autopilotIntervalMin: durableState.agentTeam.autopilotIntervalMin,
+      autopilotUseAi: durableState.agentTeam.autopilotUseAi,
+      healthScan,
+    });
+  });
+
+  app.post('/api/agents/run-single', async (req, res) => {
+    const { agentId, prompt, workspaceSnapshot } = req.body || {};
+    const agent = getAgentDefinition(String(agentId || ''));
+    if (!agent) {
+      return res.status(404).json({ ok: false, error: `Unknown AI agent ID: ${agentId}` });
+    }
+    const ctx = buildRuntimeAgentContext(workspaceSnapshot);
+    try {
+      const ai = getGeminiClient();
+      const deliverable = await executeSingleAgentWithGemini({
+        ai,
+        agent,
+        prompt: String(prompt || agent.defaultTaskPrompt),
+        trigger: 'manual',
+        runtimeContext: ctx,
+      });
+      durableState.agentTeam.reports = [deliverable, ...durableState.agentTeam.reports].slice(0, 60);
+      recordAgentSuccess(deliverable);
+      saveDurableState(durableState);
+      res.json({ ok: true, deliverable, agentState: durableState.agentTeam.agentStates[agent.id] });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      recordAgentError(agent.id, info.message);
+      saveDurableState(durableState);
+      console.error(`Agent ${agent.id} error:`, info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  app.post('/api/agents/run-team', async (req, res) => {
+    const { scope = 'c_suite_sync', department, directive, workspaceSnapshot } = req.body || {};
+    const ctx = buildRuntimeAgentContext(workspaceSnapshot);
+
+    let selectedAgents = AI_TEAM_ROSTER.filter((a) => ['ceo', 'cfo', 'principal-architect', 'app-designer', 'cmo-growth'].includes(a.id));
+    if (scope === 'department' && department) {
+      selectedAgents = AI_TEAM_ROSTER.filter((a) => a.department === department);
+    } else if (scope === 'overnight_sweep') {
+      selectedAgents = AI_TEAM_ROSTER.filter((a) =>
+        ['ceo', 'cfo', 'coo', 'principal-architect', 'security-crypto-dev', 'app-designer', 'cmo-growth', 'support-concierge'].includes(a.id)
+      );
+    } else if (scope === 'all_20') {
+      selectedAgents = AI_TEAM_ROSTER;
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const taskText = String(directive || '').trim();
+      // Cap concurrency to 2 in-flight calls with a brief stagger to avoid upstream 503/429 spikes
+      const deliverables: Awaited<ReturnType<typeof executeSingleAgentWithGemini>>[] = [];
+      const failedAgents: Array<{ agentId: string; agentName: string; error: string; status: number }> = [];
+
+      for (let i = 0; i < selectedAgents.length; i += 2) {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        const chunk = selectedAgents.slice(i, i + 2);
+        const settled = await Promise.allSettled(
+          chunk.map((agent) =>
+            executeSingleAgentWithGemini({
+              ai,
+              agent,
+              prompt: taskText || agent.defaultTaskPrompt,
+              trigger: scope === 'overnight_sweep' ? 'autopilot' : 'directive',
+              runtimeContext: ctx,
+            })
+          )
+        );
+        settled.forEach((result, idx) => {
+          const agent = chunk[idx];
+          if (result.status === 'fulfilled') {
+            deliverables.push(result.value);
+          } else {
+            const info = extractGeminiErrorInfo(result.reason);
+            recordAgentError(agent.id, info.message);
+            failedAgents.push({
+              agentId: agent.id,
+              agentName: agent.name,
+              error: info.message,
+              status: info.status,
+            });
+          }
+        });
+      }
+
+      if (deliverables.length === 0 && failedAgents.length > 0) {
+        saveDurableState(durableState);
+        const primaryStatus = failedAgents.some((f) => f.status === 503) ? 503 : failedAgents[0].status;
+        return res.status(primaryStatus).json({
+          ok: false,
+          error: failedAgents[0].error,
+          failedAgents,
+        });
+      }
+
+      durableState.agentTeam.reports = [...deliverables.reverse(), ...durableState.agentTeam.reports].slice(0, 60);
+      durableState.agentTeam.lastAutopilotRunAt = new Date().toISOString();
+      const healthScan = buildDeterministicHealthScan(ctx);
+      durableState.agentTeam.lastSystemAuditSummary = healthScan.headline;
+      for (const d of deliverables) {
+        recordAgentSuccess(d);
+      }
+      saveDurableState(durableState);
+
+      res.json({
+        ok: true,
+        count: deliverables.length,
+        deliverables,
+        failedAgents,
+        healthScan,
+      });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error('Team execution error:', info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  app.post('/api/agents/clear-reports', (_req, res) => {
+    durableState.agentTeam.reports = [];
+    saveDurableState(durableState);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/agents/meetings', (req, res) => {
+    const {
+      title,
+      scheduledForIso,
+      durationMin = 30,
+      organizerEmail = 'ndoimyaan@gmail.com',
+      attendeeIds = ['ceo', 'cfo'],
+      agendaItems = [],
+    } = req.body || {};
+
+    const cleanTitle = String(title || 'Founder · CEO & CFO Executive Strategy Sync').trim().slice(0, 140);
+    const cleanAttendees = Array.isArray(attendeeIds) && attendeeIds.length > 0
+      ? attendeeIds.map((id) => String(id)).filter((id) => Boolean(getAgentDefinition(id)))
+      : ['ceo', 'cfo'];
+    const cleanAgenda = Array.isArray(agendaItems)
+      ? agendaItems.map((a) => String(a).trim()).filter(Boolean).slice(0, 10)
+      : [];
+
+    const nowIso = new Date().toISOString();
+    const meeting: PersistedExecutiveMeeting = {
+      id: `mtg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: cleanTitle,
+      scheduledForIso: String(scheduledForIso || new Date(Date.now() + 30 * 60_000).toISOString()),
+      durationMin: Number(durationMin) >= 15 && Number(durationMin) <= 180 ? Number(durationMin) : 30,
+      organizerEmail: String(organizerEmail || 'ndoimyaan@gmail.com').trim(),
+      attendeeIds: cleanAttendees.length > 0 ? cleanAttendees : ['ceo', 'cfo'],
+      agendaItems:
+        cleanAgenda.length > 0
+          ? cleanAgenda
+          : [
+              'Review company growth priorities, trader retention, and product roadmap',
+              'Audit payout ROI, operating expenses, and SaaS subscription margins',
+            ],
+      status: 'scheduled',
+      resolutions: [],
+      transcript: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    durableState.agentTeam.meetings = [meeting, ...durableState.agentTeam.meetings].slice(0, 30);
+    saveDurableState(durableState);
+    res.json({ ok: true, meeting, meetings: durableState.agentTeam.meetings });
+  });
+
+  app.patch('/api/agents/meetings/:id', (req, res) => {
+    const meeting = durableState.agentTeam.meetings.find((m) => m.id === req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ ok: false, error: 'Executive meeting not found.' });
+    }
+    const { status, scheduledForIso, title } = req.body || {};
+    if (status === 'scheduled' || status === 'in_session' || status === 'completed') {
+      meeting.status = status;
+    }
+    if (typeof scheduledForIso === 'string' && scheduledForIso.trim()) {
+      meeting.scheduledForIso = scheduledForIso.trim();
+    }
+    if (typeof title === 'string' && title.trim()) {
+      meeting.title = title.trim().slice(0, 140);
+    }
+    meeting.updatedAt = new Date().toISOString();
+    saveDurableState(durableState);
+    res.json({ ok: true, meeting });
+  });
+
+  app.post('/api/agents/meetings/:id/converse', async (req, res) => {
+    const meeting = durableState.agentTeam.meetings.find((m) => m.id === req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ ok: false, error: 'Executive meeting not found.' });
+    }
+    const { message, workspaceSnapshot } = req.body || {};
+    const founderMessage =
+      String(message || '').trim() ||
+      'Let us convene the meeting. Aurelia (CEO) and Henrik (CFO), give me your joint executive status, financial ROI review, and top 2 decisions we should lock in right now.';
+
+    const ctx = buildRuntimeAgentContext(workspaceSnapshot);
+    try {
+      const ai = getGeminiClient();
+      const result = await executeExecutiveMeetingTurnWithGemini({
+        ai,
+        meeting,
+        founderMessage,
+        runtimeContext: ctx,
+      });
+
+      meeting.transcript = [...meeting.transcript, ...result.turns];
+      for (const r of result.jointResolutions) {
+        if (r && !meeting.resolutions.includes(r)) {
+          meeting.resolutions.push(r);
+        }
+      }
+      meeting.status = 'in_session';
+      meeting.updatedAt = new Date().toISOString();
+      saveDurableState(durableState);
+
+      res.json({
+        ok: true,
+        meeting,
+        newTurns: result.turns,
+        followUpQuestion: result.followUpQuestion,
+        latencyMs: result.latencyMs,
+      });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      console.error(`Executive meeting ${meeting.id} error:`, info.status, info.message);
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4c. 24/7 Unlimited News Agents (Live Institutional Wires + Gemini Grounding)
+  // ---------------------------------------------------------------------------
+  let newsScanInFlight = false;
+  let newsAiCooldownUntilMs = 0;
+
+  function broadcastNewsFlash(items: NewsIntelligenceItem[]) {
+    if (items.length === 0) return;
+    const lead = items[0];
+    for (const res of sseClients) {
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'news_flash',
+          headline: lead.headline,
+          deskLabel: lead.deskLabel,
+          impact: lead.impact,
+          bias: lead.bias,
+          symbols: lead.symbols,
+          count: items.length,
+          ts: Date.now(),
+        })}\n\n`
+      );
+    }
+  }
+
+  async function runNewsDeskSweep(
+    targetIds: NewsAgentId[],
+    includeAi = true
+  ): Promise<{
+    newItems: NewsIntelligenceItem[];
+    wireCount: number;
+    aiCount: number;
+    aiWarning?: string;
+  }> {
+    for (const id of targetIds) {
+      const prev = durableState.newsAgents.agentStates[id] || {
+        agentId: id,
+        enabled: durableState.newsAgents.activeAgentIds.includes(id),
+        status: 'idle' as const,
+        scansCompleted: 0,
+        headlinesLogged: 0,
+        lastRunAt: null,
+      };
+      durableState.newsAgents.agentStates[id] = { ...prev, status: 'scanning' };
+    }
+
+    // Step 1: Always ingest live zero-quota institutional wires (CNBC, Dow Jones/MW, Fed, CoinDesk, ForexFactory)
+    const liveWireItems = await fetchLiveInstitutionalWires(targetIds);
+    let aiItems: NewsIntelligenceItem[] = [];
+    let aiWarning: string | undefined;
+
+    // Step 2: Single batched Gemini Search Grounding enrichment (avoids multi-agent RPM spikes)
+    if (includeAi && process.env.GEMINI_API_KEY) {
+      if (Date.now() < newsAiCooldownUntilMs) {
+        const waitSec = Math.ceil((newsAiCooldownUntilMs - Date.now()) / 1000);
+        aiWarning = `Live institutional news wires updated. Gemini AI synthesis cooling down for ${waitSec}s after rate limit.`;
+      } else {
+        try {
+          const ai = getGeminiClient();
+          aiItems = await enrichOrScanDesksWithGemini({
+            ai,
+            targetAgentIds: targetIds,
+            liveHeadlinesSample: liveWireItems,
+          });
+        } catch (err) {
+          const info = extractGeminiErrorInfo(err);
+          if (info.status === 429 || info.status === 503) {
+            newsAiCooldownUntilMs = Date.now() + 180_000;
+          }
+          aiWarning = info.message;
+        }
+      }
+    }
+
+    const combined = [...aiItems, ...liveWireItems];
+    const existingKeys = new Set(
+      durableState.newsAgents.items.map((x) => x.headline.toLowerCase().trim())
+    );
+    const deduped: NewsIntelligenceItem[] = [];
+    for (const item of combined) {
+      const key = item.headline.toLowerCase().trim();
+      if (!key || existingKeys.has(key)) continue;
+      existingKeys.add(key);
+      deduped.push(item);
+    }
+
+    const itemsToStore = deduped.length > 0 ? deduped : combined.slice(0, 3);
+    const nowIso = new Date().toISOString();
+
+    if (itemsToStore.length > 0) {
+      durableState.newsAgents.items = [...itemsToStore, ...durableState.newsAgents.items].slice(0, 140);
+      durableState.newsAgents.lastSweepAt = nowIso;
+      durableState.newsAgents.totalScansCompleted += 1;
+      durableState.newsAgents.totalHeadlinesProcessed += itemsToStore.length;
+    }
+
+    for (const id of targetIds) {
+      const prev = durableState.newsAgents.agentStates[id] || {
+        agentId: id,
+        enabled: durableState.newsAgents.activeAgentIds.includes(id),
+        status: 'idle' as const,
+        scansCompleted: 0,
+        headlinesLogged: 0,
+        lastRunAt: null,
+      };
+      const deskNewCount = itemsToStore.filter((i) => i.agentId === id).length;
+      durableState.newsAgents.agentStates[id] = {
+        agentId: id,
+        enabled: durableState.newsAgents.activeAgentIds.includes(id),
+        status: aiWarning && itemsToStore.length === 0 ? 'error' : 'ready',
+        scansCompleted: (prev.scansCompleted || 0) + 1,
+        headlinesLogged: (prev.headlinesLogged || 0) + deskNewCount,
+        lastRunAt: nowIso,
+        lastError: aiWarning && deskNewCount === 0 ? aiWarning : undefined,
+      };
+    }
+
+    saveDurableState(durableState);
+    if (itemsToStore.length > 0) {
+      broadcastNewsFlash(itemsToStore);
+    }
+
+    return {
+      newItems: itemsToStore,
+      wireCount: liveWireItems.length,
+      aiCount: aiItems.length,
+      aiWarning,
+    };
+  }
+
+  // Initial live-wire hydration shortly after server start (zero AI quota consumed)
+  setTimeout(() => {
+    if (durableState.newsAgents.items.length === 0) {
+      void runNewsDeskSweep(durableState.newsAgents.activeAgentIds, false).catch(() => undefined);
+    }
+  }, 2500).unref();
+
+  const news247Loop = setInterval(async () => {
+    if (!durableState.newsAgents.enabled247 || newsScanInFlight) return;
+    const enabledIds = durableState.newsAgents.activeAgentIds;
+    if (!Array.isArray(enabledIds) || enabledIds.length === 0) return;
+
+    const lastMs = durableState.newsAgents.lastSweepAt
+      ? Date.parse(durableState.newsAgents.lastSweepAt)
+      : 0;
+    const intervalMs = (durableState.newsAgents.scanIntervalMin || 15) * 60_000;
+    if (lastMs > 0 && Date.now() - lastMs < intervalMs) return;
+
+    newsScanInFlight = true;
+    try {
+      await runNewsDeskSweep(enabledIds, true);
+    } finally {
+      newsScanInFlight = false;
+    }
+  }, 30_000);
+  news247Loop.unref();
+
+  app.get('/api/news-agents/state', (_req, res) => {
+    const lastMs = durableState.newsAgents.lastSweepAt
+      ? Date.parse(durableState.newsAgents.lastSweepAt)
+      : null;
+    const intervalMs = (durableState.newsAgents.scanIntervalMin || 15) * 60_000;
+    const nextSweepAt = lastMs
+      ? new Date(lastMs + intervalMs).toISOString()
+      : new Date(Date.now() + intervalMs).toISOString();
+
+    res.json({
+      ok: true,
+      roster: NEWS_AGENT_DESK,
+      enabled247: durableState.newsAgents.enabled247,
+      scanIntervalMin: durableState.newsAgents.scanIntervalMin,
+      activeAgentIds: durableState.newsAgents.activeAgentIds,
+      lastSweepAt: durableState.newsAgents.lastSweepAt,
+      nextSweepAt,
+      totalScansCompleted: durableState.newsAgents.totalScansCompleted,
+      totalHeadlinesProcessed: durableState.newsAgents.totalHeadlinesProcessed,
+      agentStates: durableState.newsAgents.agentStates,
+      items: durableState.newsAgents.items,
+      customQueries: durableState.newsAgents.customQueries,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
+  app.post('/api/news-agents/config', (req, res) => {
+    const { enabled247, scanIntervalMin, toggleAgentId } = (req.body || {}) as {
+      enabled247?: boolean;
+      scanIntervalMin?: 5 | 15 | 30 | 60;
+      toggleAgentId?: NewsAgentId;
+    };
+    if (typeof enabled247 === 'boolean') {
+      durableState.newsAgents.enabled247 = enabled247;
+    }
+    if (scanIntervalMin === 5 || scanIntervalMin === 15 || scanIntervalMin === 30 || scanIntervalMin === 60) {
+      durableState.newsAgents.scanIntervalMin = scanIntervalMin;
+    }
+    if (toggleAgentId && getNewsAgentDef(toggleAgentId)) {
+      const set = new Set<NewsAgentId>(durableState.newsAgents.activeAgentIds);
+      if (set.has(toggleAgentId)) {
+        if (set.size > 1) set.delete(toggleAgentId);
+      } else {
+        set.add(toggleAgentId);
+      }
+      durableState.newsAgents.activeAgentIds = Array.from(set);
+      const prev = durableState.newsAgents.agentStates[toggleAgentId];
+      if (prev) {
+        prev.enabled = set.has(toggleAgentId);
+      }
+    }
+    saveDurableState(durableState);
+    res.json({
+      ok: true,
+      enabled247: durableState.newsAgents.enabled247,
+      scanIntervalMin: durableState.newsAgents.scanIntervalMin,
+      activeAgentIds: durableState.newsAgents.activeAgentIds,
+    });
+  });
+
+  app.post('/api/news-agents/scan', async (req, res) => {
+    const { agentId = 'all', includeAi = true } = (req.body || {}) as {
+      agentId?: NewsAgentId | 'all';
+      includeAi?: boolean;
+    };
+    const targetIds: NewsAgentId[] =
+      agentId === 'all'
+        ? durableState.newsAgents.activeAgentIds.length > 0
+          ? durableState.newsAgents.activeAgentIds
+          : NEWS_AGENT_DESK.map((d) => d.id)
+        : [agentId];
+
+    const invalid = targetIds.find((id) => !getNewsAgentDef(id));
+    if (invalid) {
+      return res.status(400).json({ ok: false, error: `Unknown news agent: ${invalid}` });
+    }
+
+    const sweep = await runNewsDeskSweep(targetIds, Boolean(includeAi));
+    if (sweep.newItems.length === 0 && sweep.aiWarning) {
+      return res.status(502).json({
+        ok: false,
+        error: sweep.aiWarning,
+      });
+    }
+
+    res.json({
+      ok: true,
+      scannedAgentsCount: targetIds.length,
+      newItems: sweep.newItems,
+      wireCount: sweep.wireCount,
+      aiCount: sweep.aiCount,
+      aiWarning: sweep.aiWarning,
+      items: durableState.newsAgents.items,
+      totalScansCompleted: durableState.newsAgents.totalScansCompleted,
+      totalHeadlinesProcessed: durableState.newsAgents.totalHeadlinesProcessed,
+    });
+  });
+
+  app.post('/api/news-agents/ask', async (req, res) => {
+    const { query, agentFocus = 'all' } = (req.body || {}) as {
+      query?: string;
+      agentFocus?: NewsAgentId | 'all';
+    };
+    if (!query || !query.trim()) {
+      return res.status(400).json({ ok: false, error: 'Please enter a market news question or ticker.' });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(401).json({
+        ok: false,
+        error: 'GEMINI_API_KEY is not configured in server secrets.',
+      });
+    }
+    try {
+      const ai = getGeminiClient();
+      const result = await askUnlimitedNewsAgentWithGemini({
+        ai,
+        query: query.trim(),
+        agentFocus,
+      });
+      durableState.newsAgents.customQueries = [
+        result,
+        ...durableState.newsAgents.customQueries,
+      ].slice(0, 40);
+      saveDurableState(durableState);
+      res.json({
+        ok: true,
+        result,
+        customQueries: durableState.newsAgents.customQueries,
+      });
+    } catch (err) {
+      const info = extractGeminiErrorInfo(err);
+      if (info.status === 429 || info.status === 503) {
+        newsAiCooldownUntilMs = Date.now() + 120_000;
+      }
+      res.status(info.status).json({ ok: false, error: info.message, retryable: info.retryable });
+    }
+  });
+
+  app.post('/api/news-agents/pin-blackout', (req, res) => {
+    const { itemId } = (req.body || {}) as { itemId?: string };
+    const found = durableState.newsAgents.items.find((i) => i.id === itemId);
+    if (!found) {
+      return res.status(404).json({ ok: false, error: 'News item not found.' });
+    }
+    found.pinnedAsBlackout = true;
+    appendServerAuditEntry({
+      category: 'rule_change',
+      outcome: 'enforced',
+      action: 'Pinned Breaking News Blackout Window',
+      reason: `News Agent [${found.deskLabel}] pinned "${found.headline}" to Trade Copier News Blackout Guard.`,
+      symbol: found.symbols[0],
+      source: 'cloud_enforcer',
+    });
+    saveDurableState(durableState);
+    res.json({ ok: true, item: found });
+  });
+
+  app.post('/api/news-agents/clear', (_req, res) => {
+    durableState.newsAgents.items = [];
+    durableState.newsAgents.customQueries = [];
+    saveDurableState(durableState);
+    res.json({ ok: true });
+  });
+
+  // Daily Pre-Session Check-In & Immutable Daily Shield Rules Lock
+  app.get('/api/daily-ritual', (req, res) => {
+    const dateKey = String(req.query.dateKey || '').slice(0, 16);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      return res.status(400).json({ ok: false, error: 'Valid YYYY-MM-DD dateKey is required.' });
+    }
+    res.json({
+      ok: true,
+      ritual: durableState.dailyRituals[dateKey] ?? null,
+    });
+  });
+
+  app.post('/api/daily-ritual/lock', (req, res) => {
+    const body = (req.body || {}) as Partial<DailySessionRitualRecord>;
+    const dateKey = String(body.dateKey || '').slice(0, 16);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      return res.status(400).json({ ok: false, error: 'Valid YYYY-MM-DD dateKey is required.' });
+    }
+    const existing = durableState.dailyRituals[dateKey];
+    if (existing) {
+      return res.status(409).json({
+        ok: false,
+        error: `Rules and session check-in for ${dateKey} are already locked and cannot be modified until tomorrow.`,
+        ritual: existing,
+      });
+    }
+
+    const status: DailySessionRitualRecord['status'] =
+      body.status === 'day_off' ? 'day_off' : 'active_locked';
+
+    const record: DailySessionRitualRecord = {
+      dateKey,
+      status,
+      lockedAtIso: new Date().toISOString(),
+      timeZone: String(body.timeZone || 'America/New_York').slice(0, 64),
+      preSessionChecklist: Array.isArray(body.preSessionChecklist)
+        ? body.preSessionChecklist.map(String).slice(0, 10)
+        : [],
+      dailyProfitGoalUsd: Math.max(0, Number(body.dailyProfitGoalUsd) || 1000),
+      dailyMaxLossUsd: Math.max(50, Number(body.dailyMaxLossUsd) || 1000),
+      enabledRuleIds: Array.isArray(body.enabledRuleIds) ? body.enabledRuleIds : [],
+      disciplineRules: body.disciplineRules || {
+        maxConsecutiveLosses: 3,
+        cooldownMin: 15,
+        maxTradesPerDay: 8,
+        dailyProfitLock: 1500,
+        givebackPct: 0.5,
+        givebackMinPeak: 400,
+        revengeWindowMin: 3,
+      },
+      eodFlattenEnabled: Boolean(body.eodFlattenEnabled),
+      eodCutoffEt: String(body.eodCutoffEt || '16:55').slice(0, 10),
+      newsBlackoutShield: Boolean(body.newsBlackoutShield),
+    };
+
+    durableState.dailyRituals[dateKey] = record;
+    appendServerAuditEntry({
+      category: 'session',
+      outcome: 'enforced',
+      action:
+        status === 'day_off'
+          ? `Day Off Declared (${dateKey})`
+          : `Locked Daily Goal ($${record.dailyProfitGoalUsd.toLocaleString()}) & ${record.enabledRuleIds.length} Shield Rules`,
+      reason:
+        status === 'day_off'
+          ? 'Trader chose to stand down during pre-session check-in; new entries locked for the day.'
+          : `Immutable daily session contract locked for ${dateKey} (Max Loss $${record.dailyMaxLossUsd.toLocaleString()}, ${record.enabledRuleIds.length} shield rules active).`,
+      source: 'client_gate',
+    });
+    saveDurableState(durableState);
+    res.json({ ok: true, ritual: record });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. Vite Middleware (Dev) or Static Serve (Production)
+  // ---------------------------------------------------------------------------
+  if (process.env.NODE_ENV !== 'production') {
+    if (process.env.ENABLE_HMR !== 'true') {
+      app.get('/@vite/client', (_req, res) => {
+        res.type('application/javascript').send(
+          [
+            'import "/node_modules/vite/dist/client/env.mjs";',
+            'const sheetsMap = new Map();',
+            'let lastInsertedStyle;',
+            'export function updateStyle(id, content) {',
+            '  let style = sheetsMap.get(id);',
+            '  if (!style) {',
+            '    style = document.createElement("style");',
+            '    style.setAttribute("type", "text/css");',
+            '    style.setAttribute("data-vite-dev-id", id);',
+            '    style.textContent = content;',
+            '    if (!lastInsertedStyle) {',
+            '      document.head.appendChild(style);',
+            '      setTimeout(() => { lastInsertedStyle = undefined; }, 0);',
+            '    } else {',
+            '      lastInsertedStyle.insertAdjacentElement("afterend", style);',
+            '    }',
+            '    lastInsertedStyle = style;',
+            '  } else if (style.textContent !== content) {',
+            '    style.textContent = content;',
+            '  }',
+            '  sheetsMap.set(id, style);',
+            '}',
+            'export function removeStyle(id) {',
+            '  const style = sheetsMap.get(id);',
+            '  if (style) {',
+            '    document.head.removeChild(style);',
+            '    sheetsMap.delete(id);',
+            '  }',
+            '}',
+            'export function createHotContext() {',
+            '  return {',
+            '    data: {},',
+            '    accept() {},',
+            '    dispose() {},',
+            '    prune() {},',
+            '    decline() {},',
+            '    invalidate() {},',
+            '    on() {},',
+            '    off() {},',
+            '    send() {},',
+            '  };',
+            '}',
+            'export function injectQuery(url, queryToInject) {',
+            '  if (!url || (url[0] !== "." && url[0] !== "/")) return url;',
+            '  const pathname = url.replace(/[?#].*$/, "");',
+            '  const { search, hash } = new URL(url, "http://vite.dev");',
+            '  return `${pathname}?${queryToInject}${search ? "&" + search.slice(1) : ""}${hash || ""}`;',
+            '}',
+            'export class ErrorOverlay {}',
+          ].join('\n')
+        );
+      });
+    }
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ProGuard server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start ProGuard server:', err);
+  process.exit(1);
+});

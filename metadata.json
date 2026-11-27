@@ -1,0 +1,6 @@
+{
+  "name": "ProGuard",
+  "description": "Low-latency prop-firm drawdown protection, rule-aware trade copier, tamper-evident hash-chained ledger, and AI risk console for futures and CFD day traders.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

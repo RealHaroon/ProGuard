@@ -1,0 +1,128 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Outfit', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Limestone Gallery Light Theme */
+    --pg-canvas: #F5F4F0;
+    --pg-surface: #FFFFFF;
+    --pg-surface-muted: #ECEAE4;
+    --pg-border: rgba(24, 24, 27, 0.085);
+    --pg-glow: radial-gradient(ellipse 85% 42% at 50% -14%, rgba(16, 185, 129, 0.065), transparent 68%);
+  }
+
+  .dark {
+    /* Obsidian Studio Dark Theme */
+    --pg-canvas: #09090B;
+    --pg-surface: #111114;
+    --pg-surface-muted: #18181C;
+    --pg-border: rgba(255, 255, 255, 0.085);
+    --pg-glow: radial-gradient(ellipse 85% 45% at 50% -14%, rgba(16, 185, 129, 0.075), transparent 68%);
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--pg-canvas);
+    background-image: var(--pg-glow);
+    background-repeat: no-repeat;
+    line-height: 1.55;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    letter-spacing: -0.025em;
+  }
+
+  .font-mono, .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Luxury Architectural Surfaces */
+@layer components {
+  .pg-surface {
+    background-color: var(--pg-surface);
+    border: 1px solid var(--pg-border);
+    border-radius: 1.125rem;
+    box-shadow: 0 2px 12px -4px rgba(24, 24, 27, 0.045), 0 1px 2px 0 rgba(24, 24, 27, 0.03);
+  }
+
+  .dark .pg-surface {
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.055),
+      0 18px 40px -22px rgba(0, 0, 0, 0.75);
+  }
+
+  .pg-surface-muted {
+    background-color: var(--pg-surface-muted);
+    border: 1px solid var(--pg-border);
+    border-radius: 0.875rem;
+  }
+
+  .pg-btn-primary {
+    background-color: #111114;
+    color: #FFFFFF;
+    border-radius: 0.75rem;
+    font-weight: 600;
+    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .pg-btn-primary:hover {
+    background-color: #27272A;
+  }
+
+  .dark .pg-btn-primary {
+    background-color: #FAFAFA;
+    color: #09090B;
+  }
+
+  .dark .pg-btn-primary:hover {
+    background-color: #E4E4E7;
+  }
+
+  .pg-kpi-value {
+    font-family: var(--font-display);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+  }
+
+  /* Mobile safe-area spacing for PWA standalone mode */
+  .pb-safe {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+  .pt-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+}
+
+/* Smooth crisp micro-interactions within 200ms budget */
+button, a, input, select, textarea {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Crisp keyboard accessibility & understated scrollbars */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid rgb(16 185 129 / 0.8);
+  outline-offset: 2px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(161, 161, 170, 0.25) transparent;
+}

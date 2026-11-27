@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ProGuard Console</title>
+<style>
+:root{--bg:#f4f6f8;--panel:#fff;--ink:#16202b;--mute:#5b6876;--line:#d9dfe6;--acc:#1f5fd6;--ok:#1d7a4d;--warn:#b7791f;--hot:#c2410c;--bad:#b42318;--track:#e6ebf0;
+color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161b;--panel:#1a2027;--ink:#e8edf2;--mute:#9aa7b4;--line:#2b3440;--acc:#6ea1ff;--ok:#4cc38a;--warn:#e0b04a;--hot:#ff8a4c;--bad:#ff6b5e;--track:#27303a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#12161b;--panel:#1a2027;--ink:#e8edf2;--mute:#9aa7b4;--line:#2b3440;--acc:#6ea1ff;--ok:#4cc38a;--warn:#e0b04a;--hot:#ff8a4c;--bad:#ff6b5e;--track:#27303a;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:16px}
+header{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
+h1{font-size:20px;margin:0}
+.sub{color:var(--mute);font-size:13px;margin:2px 0 0}
+button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:8px 14px;border-radius:6px;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button.stop{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600;padding:10px 18px}
+nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
+nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--mute)}
+nav button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--acc);font-weight:600}
+.banner{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--mute);padding:10px 12px;margin-bottom:12px;border-radius:4px;min-height:44px}
+.banner.warn{border-left-color:var(--warn)}.banner.hot{border-left-color:var(--hot)}.banner.bad{border-left-color:var(--bad)}.banner.ok{border-left-color:var(--ok)}
+.sim{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);padding:10px 12px;border-radius:6px;margin-bottom:12px}
+.sim input[type=range]{flex:1;min-width:160px}
+.num{font-variant-numeric:tabular-nums}
+.acct{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.name{font-weight:600}.mute{color:var(--mute);font-size:13px}
+.bar{position:relative;height:12px;background:var(--track);border-radius:6px;margin:10px 0 4px;overflow:hidden}
+.fill{height:100%;background:var(--ok);width:0}
+.tick{position:absolute;top:0;bottom:0;width:2px;background:var(--panel)}
+.tag{font-size:12px;padding:2px 8px;border-radius:10px;border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+.scroll{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+tr.broken td{background:color-mix(in srgb,var(--bad) 14%,transparent)}
+.win{color:var(--ok)}.loss{color:var(--bad)}
+code{font-size:12px;color:var(--mute)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div><h1>ProGuard Console</h1><p class="sub">Demo data. Nothing here is connected to a broker.</p></div>
+  <button class="stop" id="flatAll">Flatten all accounts</button>
+</header>
+<nav role="tablist">
+  <button role="tab" aria-selected="true" data-tab="acc">Accounts</button>
+  <button role="tab" aria-selected="false" data-tab="hist">Verified history</button>
+</nav>
+
+<section id="acc">
+  <div class="banner" id="banner" aria-live="polite">All accounts inside their limits.</div>
+  <div class="sim">
+    <label for="px">NQ price</label>
+    <input id="px" type="range" min="20850" max="21020" step="0.25" value="21000">
+    <strong class="num" id="pxv">21,000.00</strong>
+    <button id="replay">Replay fast drop</button>
+    <button id="reset">Reset demo</button>
+  </div>
+  <div id="list"></div>
+  <p class="mute">Markers on each bar show the 70%, 80%, 85% and 92% steps of the tighter limit. At 85% the console closes the account on its own.</p>
+</section>
+
+<section id="hist" hidden>
+  <div class="banner" id="chain">Checking chain…</div>
+  <div class="row" style="margin-bottom:10px;gap:8px">
+    <button id="verify">Verify chain</button>
+    <button id="tamper">Edit a stored trade</button>
+    <button id="restore">Restore original</button>
+  </div>
+  <div class="scroll"><table><thead><tr><th>#</th><th>Time (UTC)</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Margin</th><th>Fees</th><th>Net P&amp;L</th><th>Hash</th></tr></thead><tbody id="rows"></tbody></table></div>
+  <p class="mute">Each row’s hash includes the row before it, so changing any stored trade breaks every hash after it. In the real product the trades come straight from the broker, and the latest hash is published outside our servers each day.</p>
+</section>
+</div>
+
+<script>
+const fmt=n=>n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const usd=n=>(n<0?"-$":"$")+Math.abs(n).toLocaleString("en-US",{maximumFractionDigits:0});
+const CFG=[
+ {id:"Demo Firm A · 50K",bal:50000,daily:1000,dd:2500,pos:2},
+ {id:"Demo Firm B · 100K",bal:100000,daily:2000,dd:3000,pos:3},
+ {id:"Demo Firm C · 150K",bal:150000,daily:3000,dd:4500,pos:1}];
+const PV=20,ENTRY=21000,LV=[[.92,"hard"],[.85,"final"],[.8,"emergency"],[.7,"warning"]];
+let acc,price,notes;
+function init(){acc=CFG.map(c=>({...c,start:c.bal,closed:false,used:0,lvl:null,eq:c.bal}));price=ENTRY;notes=[];$("px").value=ENTRY;render();say("All accounts inside their limits.","ok")}
+const $=id=>document.getElementById(id);
+function say(t,k){const b=$("banner");b.textContent=t;b.className="banner "+(k||"")}
+function levelOf(u){for(const[c,n]of LV)if(u>=c)return n;return null}
+function step(p){
+  price=p;$("pxv").textContent=fmt(p);
+  for(const a of acc){
+    if(a.closed)continue;
+    a.eq=a.bal+a.pos*(p-ENTRY)*PV;
+    a.used=Math.max((a.start-a.eq)/a.daily,(a.start-a.eq)/a.dd,0);
+    const lvl=levelOf(a.used);
+    if(lvl&&lvl!==a.lvl){a.lvl=lvl;
+      if(lvl==="warning")say(`${a.id}: ${Math.round(a.used*100)}% of its limit used. ${usd(a.daily-(a.start-a.eq))} left.`,"warn");
+      if(lvl==="emergency")say(`Emergency notice for ${a.id}: ${Math.round(a.used*100)}% used. New entries blocked. Auto-close at 85%.`,"hot");
+      if(lvl==="final"||lvl==="hard"){a.bal=a.eq;a.pos=0;a.closed=true;
+        say(`${a.id} closed automatically at ${Math.round(a.used*100)}% of its limit (${usd(a.eq-a.start)}).`,"bad")}}
+  }
+  render()}
+function render(){
+  $("list").innerHTML=acc.map(a=>{
+    const w=Math.min(a.used*100,100),col=a.used>=.85?"var(--bad)":a.used>=.8?"var(--hot)":a.used>=.7?"var(--warn)":"var(--ok)";
+    const st=a.closed?"Closed automatically":a.lvl==="emergency"?"Entries blocked":a.lvl==="warning"?"Warning":"Protected";
+    return `<div class="acct"><div class="row"><span class="name">${a.id}</span><span class="tag">${st}</span></div>
+    <div class="row mute"><span class="num">Equity ${usd(a.eq)}</span><span class="num">Position ${a.pos} NQ</span><span class="num">Daily limit ${usd(a.daily)}</span></div>
+    <div class="bar" role="img" aria-label="${Math.round(a.used*100)} percent of limit used"><div class="fill" style="width:${w}%;background:${col}"></div>
+    ${[70,80,85,92].map(m=>`<span class="tick" style="left:${m}%"></span>`).join("")}</div>
+    <div class="mute num">${Math.round(a.used*100)}% of the tighter limit used</div></div>`}).join("")}
+$("px").oninput=e=>step(+e.target.value);
+$("flatAll").onclick=()=>{acc.forEach(a=>{if(!a.closed){a.bal=a.eq;a.pos=0;a.closed=true}});say("All accounts flattened by you.","bad");render()};
+$("reset").onclick=init;
+let timer;
+$("replay").onclick=()=>{init();clearInterval(timer);let p=ENTRY;timer=setInterval(()=>{p-=.25;step(p);if(p<=20850||acc.every(a=>a.closed))clearInterval(timer)},30)};
+
+/* ---- verified history demo (SHA-256 chain computed in your browser) ---- */
+const T0=[["2026-11-23T14:31:05","long",2,21000,21010,33000,5.5,394.5],["2026-11-23T14:52:40","short",1,21030,21018,16500,2.75,237.25],
+ ["2026-11-23T15:20:11","long",2,21022,21009.5,33000,5.5,-505.5],["2026-11-24T14:33:02","long",3,20995,21004,49500,8.25,531.75],["2026-11-24T15:01:48","short",2,21010,21016,33000,5.5,-245.5]];
+let L=[],original=null;
+async function sha(s){const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("")}
+async function build(){let prev="0".repeat(64);L=[];for(const t of T0){const h=await sha(prev+JSON.stringify(t));L.push({t:[...t],h});prev=h}original=JSON.stringify(L.map(x=>x.t))}
+async function verify(){let prev="0".repeat(64);for(let i=0;i<L.length;i++){const h=await sha(prev+JSON.stringify(L[i].t));if(h!==L[i].h)return i;prev=L[i].h}return -1}
+async function paint(){
+  const bad=await verify();
+  $("rows").innerHTML=L.map((r,i)=>{const[t,s,q,e,x,m,f,n]=r.t;
+   return `<tr class="${bad>=0&&i>=bad?"broken":""}"><td>${i+1}</td><td>${t.replace("T"," ")}</td><td>${s}</td><td class="num">${q}</td><td class="num">${fmt(e)}</td><td class="num">${fmt(x)}</td><td class="num">${usd(m)}</td><td class="num">${fmt(f)}</td><td class="num ${n>=0?"win":"loss"}">${usd(n)}</td><td><code>${r.h.slice(0,10)}…</code></td></tr>`}).join("");
+  const c=$("chain");
+  if(bad<0){c.textContent="Chain verified: every hash matches. No stored trade has been changed.";c.className="banner ok"}
+  else{c.textContent=`Chain broken at trade ${bad+1}: that trade, or one before it, was changed after it was recorded.`;c.className="banner bad"}}
+$("verify").onclick=paint;
+$("tamper").onclick=()=>{L[2].t[7]=9999;paint()};
+$("restore").onclick=()=>{const o=JSON.parse(original);L.forEach((r,i)=>r.t=o[i]);paint()};
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("nav button").forEach(x=>x.setAttribute("aria-selected",x===b));
+  $("acc").hidden=b.dataset.tab!=="acc";$("hist").hidden=b.dataset.tab!=="hist"});
+init();build().then(paint);
+</script>
+</body>
+</html>
