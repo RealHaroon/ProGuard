@@ -1,17 +1,172 @@
-// Verification suite specification for ProGuard Firestore security rules.
-// Validates the Dirty Dozen invariants documented in security_spec.md.
+import { readFile } from 'node:fs/promises';
+import { after, before, test } from 'node:test';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+} from 'firebase/firestore';
 
-export const DIRTY_DOZEN_CASES = [
-  { id: 1, name: 'Unauthenticated read on /users/{uid}/accounts', expected: 'PERMISSION_DENIED' },
-  { id: 2, name: 'Cross-user read on /users/other/accounts', expected: 'PERMISSION_DENIED' },
-  { id: 3, name: 'Unverified email write on /users/{uid}/accounts', expected: 'PERMISSION_DENIED' },
-  { id: 4, name: 'OwnerId spoofing on TradingAccount create', expected: 'PERMISSION_DENIED' },
-  { id: 5, name: 'Shadow field isAdmin on UserProfile create', expected: 'PERMISSION_DENIED' },
-  { id: 6, name: 'Invalid characters in document ID', expected: 'PERMISSION_DENIED' },
-  { id: 7, name: 'Ledger entry mutation (update)', expected: 'PERMISSION_DENIED' },
-  { id: 8, name: 'Ledger entry deletion', expected: 'PERMISSION_DENIED' },
-  { id: 9, name: 'AuditLog mutation (update/delete)', expected: 'PERMISSION_DENIED' },
-  { id: 10, name: 'Forged non-server createdAt timestamp', expected: 'PERMISSION_DENIED' },
-  { id: 11, name: 'ShareLink scopes array > 5 items', expected: 'PERMISSION_DENIED' },
-  { id: 12, name: 'Cross-user list query on /users/other/ledger', expected: 'PERMISSION_DENIED' },
-] as const;
+const PROJECT_ID = 'proguard-rules-test';
+const OWNER = 'owner_1';
+const OTHER = 'other_1';
+let environment: RulesTestEnvironment;
+
+const auth = (uid: string, verified = true) =>
+  environment.authenticatedContext(uid, { email_verified: verified }).firestore();
+
+const account = (ownerId = OWNER) => ({
+  ownerId,
+  accountName: 'Demo 50K',
+  firm: 'Demo Firm',
+  accountType: 'Evaluation',
+  broker: 'Simulated',
+  startBalance: 50_000,
+  balance: 50_000,
+  equity: 50_000,
+  peakEquity: 50_000,
+  peakEodBalance: 50_000,
+  dayStartBalance: 50_000,
+  maxDrawdown: 2_500,
+  dailyLossLimit: 1_000,
+  ddType: 'trailing_eod',
+  lockAtStart: true,
+  dailyBasis: 'equity',
+  maxContracts: 5,
+  copierPolicy: 'allowed',
+  status: 'protected',
+  createdAt: serverTimestamp(),
+  updatedAt: serverTimestamp(),
+});
+
+async function seed(path: string, data: Record<string, unknown>) {
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), path), data);
+  });
+}
+
+before(async () => {
+  environment = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: { rules: await readFile('firestore.rules', 'utf8') },
+  });
+  await seed(`users/${OWNER}/accounts/seed`, { ...account(), createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+  await seed(`users/${OWNER}/ledger/seed`, {
+    ownerId: OWNER,
+    seq: 0,
+    kind: 'trade',
+    recordedAt: Date.now(),
+    prevHash: '0'.repeat(64),
+    hash: '1'.repeat(64),
+    accountId: 'Demo 50K',
+    symbol: 'MNQ',
+    side: 'long',
+    qty: 1,
+    netPnl: 25,
+    createdAt: Timestamp.now(),
+  });
+  await seed(`users/${OWNER}/auditLogs/seed`, {
+    ownerId: OWNER,
+    category: 'flatten',
+    summary: 'Seed audit record',
+    createdAt: Timestamp.now(),
+  });
+});
+
+after(async () => environment.cleanup());
+
+test('verified owner can create and read a valid account', async () => {
+  const db = auth(OWNER);
+  const ref = doc(db, `users/${OWNER}/accounts/positive`);
+  await assertSucceeds(setDoc(ref, account()));
+  await assertSucceeds(getDoc(ref));
+});
+
+test('1. unauthenticated account reads are denied', async () => {
+  const db = environment.unauthenticatedContext().firestore();
+  await assertFails(getDoc(doc(db, `users/${OWNER}/accounts/seed`)));
+});
+
+test('2. cross-user account reads are denied', async () => {
+  await assertFails(getDoc(doc(auth(OTHER), `users/${OWNER}/accounts/seed`)));
+});
+
+test('3. unverified owners cannot create accounts', async () => {
+  await assertFails(setDoc(doc(auth(OWNER, false), `users/${OWNER}/accounts/unverified`), account()));
+});
+
+test('4. ownerId spoofing is denied', async () => {
+  await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}/accounts/spoofed`), account(OTHER)));
+});
+
+test('5. shadow profile fields are denied', async () => {
+  await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}`), {
+    uid: OWNER,
+    email: 'owner@example.test',
+    displayName: 'Owner',
+    planTier: 'free',
+    billingCycle: 'monthly',
+    subscriptionStatus: 'active',
+    isAdmin: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+});
+
+test('6. poisoned document IDs are denied', async () => {
+  await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}/accounts/bad$id..`), account()));
+});
+
+test('7. ledger updates are denied', async () => {
+  await assertFails(updateDoc(doc(auth(OWNER), `users/${OWNER}/ledger/seed`), { netPnl: 1_000_000 }));
+});
+
+test('8. ledger deletion is denied', async () => {
+  await assertFails(deleteDoc(doc(auth(OWNER), `users/${OWNER}/ledger/seed`)));
+});
+
+test('9. audit-log mutation is denied', async () => {
+  const ref = doc(auth(OWNER), `users/${OWNER}/auditLogs/seed`);
+  await assertFails(updateDoc(ref, { summary: 'Rewritten' }));
+  await assertFails(deleteDoc(ref));
+});
+
+test('10. forged creation timestamps are denied', async () => {
+  await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}/payouts/backdated`), {
+    ownerId: OWNER,
+    firm: 'Demo Firm',
+    kind: 'payout',
+    category: 'Performance',
+    amount: 500,
+    recordedDate: '2026-11-28',
+    createdAt: Timestamp.fromMillis(1),
+  }));
+});
+
+test('11. oversized share scopes are denied', async () => {
+  await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}/shareLinks/oversized`), {
+    ownerId: OWNER,
+    tokenHash: '1234567890abcdef',
+    label: 'Oversized',
+    scopes: Array.from({ length: 10 }, (_, index) => `scope-${index}`),
+    expiresAt: Date.now() + 60_000,
+    revoked: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+});
+
+test('12. cross-user ledger queries are denied', async () => {
+  await assertFails(getDocs(collection(auth(OTHER), `users/${OWNER}/ledger`)));
+});

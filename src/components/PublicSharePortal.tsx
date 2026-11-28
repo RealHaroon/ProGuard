@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import { ArrowLeft, CheckCircle2, Download, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { generateInvestorHtml, verifyLedgerChain } from '../engine/ledger';
 import { getInstrumentSpec } from '../engine/instruments';
@@ -50,7 +51,7 @@ export const PublicSharePortal: React.FC<PublicSharePortalProps> = ({ token, onE
     let cancelled = false;
     setLoading(true);
     setError('');
-    fetch(`/api/share/${encodeURIComponent(token)}`)
+    apiFetch(`/api/share/${encodeURIComponent(token)}`)
       .then(async (r) => {
         const data = (await r.json()) as SharePortalPayload;
         if (!r.ok || !data.ok) {

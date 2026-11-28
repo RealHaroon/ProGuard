@@ -46,12 +46,28 @@ import {
   getNewsAgentDef,
   NEWS_AGENT_DESK,
 } from './server/newsAgents.ts';
+import {
+  apiRateLimit,
+  DEMO_MODE,
+  rejectLiveBrokerInDemo,
+  requireDemoOwner,
+} from './server/demoMode.ts';
+import { validateCopierDispatch, validateOrderInput } from './server/requestValidation.ts';
+import { registerTradingViewRoutes } from './server/routes/tradingViewRoutes.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
+
+function asyncRoute(
+  handler: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>
+): express.RequestHandler {
+  return (req, res, next) => {
+    void handler(req, res, next).catch(next);
+  };
+}
 
 // ---------------------------------------------------------------------------
 // 1. Gemini AI Server Client (User-Agent: 'aistudio-build')
@@ -101,13 +117,6 @@ function decryptSecret(payload: { iv: string; tag: string; ciphertext: string })
     decipher.final(),
   ]);
   return decrypted.toString('utf8');
-}
-
-function timingSafeMatch(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +273,6 @@ function getLatencyReport() {
   };
 }
 
-let webhookSecret = process.env.TRADINGVIEW_WEBHOOK_SECRET || 'proguard-tv-secret';
 const watchdogState = {
   armed: durableState.watchdogArmed,
   graceSec: durableState.watchdogGraceSec,
@@ -597,7 +605,8 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '1mb' }));
+  app.use('/api', apiRateLimit, requireDemoOwner);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -607,6 +616,9 @@ async function startServer() {
       brokerMode: brokerSession.mode,
       boundAccountsCount: accountBindings.size,
       durableStoreActive: true,
+      demoMode: DEMO_MODE,
+      executionPolicy: DEMO_MODE ? 'simulated_and_sandbox_only' : 'configured_environment',
+      marketDataSource: 'simulated',
     });
   });
 
@@ -625,6 +637,7 @@ async function startServer() {
         price: marketState.price,
         esPrice: marketState.esPrice,
         regime: marketState.regime,
+        source: 'simulated',
         ts: Date.now(),
         latencyUs: 1.2,
       })}\n\n`
@@ -767,53 +780,18 @@ async function startServer() {
     res.send(generateLocalBridgeScript());
   });
 
-  // TradingView Webhook Gate
-  app.post('/api/webhook/tradingview', (req, res) => {
-    const payload = req.body || {};
-    const provided = String(payload.secret || '');
-    if (!timingSafeMatch(provided, webhookSecret)) {
-      return res.status(401).json({ status: 'rejected', reason: 'Invalid webhook secret (timingSafeEqual failed)' });
-    }
-    const required = ['id', 'symbol', 'action', 'qty'];
-    const missing = required.filter((k) => payload[k] === undefined || payload[k] === '');
-    const validActions = ['buy', 'sell', 'exit_long', 'exit_short'];
-    if (missing.length > 0 || !validActions.includes(payload.action)) {
-      return res.status(400).json({
-        status: 'rejected',
-        reason: `Invalid payload: ${missing.length ? 'missing ' + missing.join(', ') : 'unknown action'}`,
-      });
-    }
-    const eventData = {
-      type: 'webhook_order',
-      order: {
-        id: String(payload.id),
-        symbol: String(payload.symbol),
-        action: String(payload.action),
-        qty: Number(payload.qty),
-        stopTicks: payload.stop_ticks !== undefined && payload.stop_ticks !== null ? Number(payload.stop_ticks) : null,
-        tickValue: Number(payload.tick_value ?? 5),
-        receivedAt: new Date().toISOString(),
-      },
-    };
+  registerTradingViewRoutes(app, (eventData) => {
     for (const client of sseClients) {
       client.write(`data: ${JSON.stringify(eventData)}\n\n`);
     }
-    res.json({ status: 'queued_through_risk_gate', order: eventData.order });
-  });
-
-  app.post('/api/webhook/rotate-secret', (req, res) => {
-    const { newSecret } = req.body || {};
-    if (typeof newSecret === 'string' && newSecret.trim().length >= 8) {
-      webhookSecret = newSecret.trim();
-      return res.json({ ok: true, maskedSecret: webhookSecret.slice(0, 4) + '••••' });
-    }
-    webhookSecret = 'pg_tv_' + crypto.randomBytes(12).toString('hex');
-    res.json({ ok: true, secret: webhookSecret });
   });
 
   // Unified Multi-Broker Connect Endpoint (All 15 Platforms)
   app.post('/api/brokers/connect', async (req, res) => {
     const { environment, accountSpec, accountId, accessToken, username, password, bridgeUrl, cid, sec } = req.body || {};
+    const demoEnvironment = environment === 'Rithmic' ? req.body?.rithmicEnvironment : environment;
+    const demoRejection = rejectLiveBrokerInDemo(demoEnvironment);
+    if (demoRejection) return res.status(403).json({ ok: false, error: demoRejection });
     const validModes: ExtendedBrokerKind[] = [
       'Simulated',
       'TradovateDemo',
@@ -950,6 +928,9 @@ async function startServer() {
     if (!tradingAccountId) {
       return res.status(400).json({ ok: false, error: 'tradingAccountId is required.' });
     }
+    const demoEnvironment = environment === 'Rithmic' ? req.body?.rithmicEnvironment : environment;
+    const demoRejection = rejectLiveBrokerInDemo(demoEnvironment);
+    if (demoRejection) return res.status(403).json({ ok: false, error: demoRejection });
     const mode = (environment || 'Simulated') as ExtendedBrokerKind;
     if (mode === 'Simulated') {
       accountBindings.delete(String(tradingAccountId));
@@ -1043,16 +1024,26 @@ async function startServer() {
   });
 
   // Concurrent Multi-Account Copier Dispatch (#12)
-  app.post('/api/brokers/copier/dispatch', async (req, res) => {
+  app.post('/api/brokers/copier/dispatch', asyncRoute(async (req, res) => {
     const t0 = process.hrtime.bigint();
-    const { orderId, symbol, side, copierMode, legs } = req.body || {};
-    if (!orderId || !symbol || !side || !Array.isArray(legs)) {
-      return res.status(400).json({ ok: false, error: 'orderId, symbol, side, and legs[] are required.' });
-    }
+    const validated = validateCopierDispatch(req.body);
+    if (!validated.ok) return res.status(400).json({ ok: false, error: validated.error });
+    const { order, legs } = validated.value;
+    const { orderId, symbol, side, copierMode } = order;
 
-    const dispatches = await Promise.all(
+    const settledDispatches = await Promise.allSettled(
       legs.map(async (leg: { accountId: string; qty: number }) => {
         const binding = accountBindings.get(String(leg.accountId));
+        const legOrderId = `${orderId}-${leg.accountId}`;
+        if (brokerSession.sentOrderIds.has(legOrderId)) {
+          return {
+            accountId: leg.accountId,
+            mode: binding?.mode || brokerSession.mode,
+            transport: 'idempotency',
+            preview: 'DEDUPLICATED',
+            latencyUs: 0,
+          };
+        }
         if (!binding) {
           if (brokerSession.mode === 'Rithmic') {
             const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
@@ -1094,15 +1085,45 @@ async function startServer() {
         return { accountId: leg.accountId, mode: binding.mode, transport: 'paper_fallback', preview: `${binding.mode}:${side}:${symbol}`, latencyUs: 2.0 };
       })
     );
+    settledDispatches.forEach((item, index) => {
+      if (item.status === 'fulfilled') {
+        brokerSession.sentOrderIds.add(`${orderId}-${legs[index].accountId}`);
+      }
+    });
 
+    const dispatches = settledDispatches.flatMap((item) => item.status === 'fulfilled'
+      ? [{
+          ...item.value,
+          executionSource: item.value.mode === 'Simulated' ? 'simulated' : 'broker_sandbox',
+          confirmation: item.value.mode === 'Simulated' ? 'simulated_fill' : 'broker_acknowledged',
+        }]
+      : []);
+    const failures = settledDispatches
+      .map((item, index) => ({ item, accountId: legs[index]?.accountId || 'unknown' }))
+      .filter(({ item }) => item.status === 'rejected')
+      .map(({ item, accountId }) => ({
+        accountId,
+        error: item.status === 'rejected' && item.reason instanceof Error
+          ? item.reason.message
+          : 'Broker dispatch failed.',
+      }));
     const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
     recordLatencyUs(elapsedUs);
-    res.json({ ok: true, copierMode: copierMode || 'cloud', dispatches, totalLatencyUs: elapsedUs });
-  });
+    res.status(dispatches.length === 0 && failures.length > 0 ? 502 : 200).json({
+      ok: failures.length === 0,
+      partial: dispatches.length > 0 && failures.length > 0,
+      copierMode,
+      dispatches,
+      failures,
+      totalLatencyUs: elapsedUs,
+    });
+  }));
 
   // Dedicated Rithmic R|Protocol Endpoints
   app.post('/api/brokers/rithmic/connect', async (req, res) => {
     const { environment, systemName, fcmId, ibId, accountSpec, accountId, gatewayUrl, userId, username, password, accessToken } = req.body || {};
+    const demoRejection = rejectLiveBrokerInDemo(environment);
+    if (demoRejection) return res.status(403).json({ ok: false, error: demoRejection });
     const cred = String(accessToken || password || '').trim();
     if (!cred && !userId && !username) {
       return res.status(400).json({ ok: false, error: 'Provide Rithmic User ID + Password or an API / Bridge token.' });
@@ -1167,6 +1188,8 @@ async function startServer() {
 
   app.post('/api/brokers/tradovate/connect', async (req, res) => {
     const { environment, accountSpec, accountId, accessToken, username, password, cid, sec } = req.body || {};
+    const demoRejection = rejectLiveBrokerInDemo(environment);
+    if (demoRejection) return res.status(403).json({ ok: false, error: demoRejection });
     if (environment === 'Simulated') {
       brokerSession.mode = 'Simulated';
       brokerSession.encryptedToken = null;
@@ -1206,24 +1229,30 @@ async function startServer() {
     });
   });
 
-  app.post('/api/brokers/order', async (req, res) => {
+  app.post('/api/brokers/order', asyncRoute(async (req, res) => {
     const t0 = process.hrtime.bigint();
-    const { orderId, symbol, side, qty, copierMode } = req.body || {};
-    if (!orderId || !symbol || !side || !qty) {
-      return res.status(400).json({ ok: false, error: 'Missing orderId, symbol, side, or qty.' });
-    }
+    const validated = validateOrderInput(req.body);
+    if (!validated.ok) return res.status(400).json({ ok: false, error: validated.error });
+    const { orderId, symbol, side, qty, copierMode } = validated.value;
     const idempKey = String(orderId);
     if (brokerSession.sentOrderIds.has(idempKey)) {
-      return res.json({ ok: true, deduplicated: true, mode: brokerSession.mode });
+      return res.json({
+        ok: true,
+        deduplicated: true,
+        mode: brokerSession.mode,
+        copierMode,
+        executionSource: brokerSession.mode === 'Simulated' ? 'simulated' : 'broker_sandbox',
+        confirmation: brokerSession.mode === 'Simulated' ? 'simulated_fill' : 'broker_acknowledged',
+      });
     }
-    brokerSession.sentOrderIds.add(idempKey);
-    serverSimAdapter.place(String(symbol), side === 'sell' ? 'sell' : 'buy', Number(qty), idempKey);
 
     let binaryFrameHex: string | undefined;
     let protocolPreview: string | undefined;
     let transport: string = 'simulated';
 
-    if (brokerSession.mode === 'Rithmic') {
+    if (brokerSession.mode === 'Simulated') {
+      serverSimAdapter.place(symbol, side, qty, idempKey);
+    } else if (brokerSession.mode === 'Rithmic') {
       const token = brokerSession.encryptedToken ? decryptSecret(brokerSession.encryptedToken) : undefined;
       const rithmicOut = await rithmicAdapter.placeOrder(
         { orderId: idempKey, symbol: String(symbol), side: side === 'sell' ? 'sell' : 'buy', qty: Number(qty), orderType: 'Market' },
@@ -1250,6 +1279,7 @@ async function startServer() {
       protocolPreview = out.protocolFramePreview;
       transport = out.transport;
     }
+    brokerSession.sentOrderIds.add(idempKey);
 
     const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
     recordLatencyUs(Math.max(0.8, elapsedUs));
@@ -1257,12 +1287,14 @@ async function startServer() {
       ok: true,
       mode: brokerSession.mode,
       transport,
-      copierMode: copierMode || 'cloud',
+      copierMode,
+      executionSource: brokerSession.mode === 'Simulated' ? 'simulated' : 'broker_sandbox',
+      confirmation: brokerSession.mode === 'Simulated' ? 'simulated_fill' : 'broker_acknowledged',
       binaryFrameHex,
       protocolPreview,
       latencyUs: elapsedUs,
     });
-  });
+  }));
 
   app.post('/api/brokers/flatten-all', async (_req, res) => {
     const t0 = process.hrtime.bigint();
@@ -2190,6 +2222,17 @@ async function startServer() {
   // Billing Checkout & Session Fulfillment (#33)
   app.post('/api/billing/checkout', async (req, res) => {
     const { planTier, billingCycle, email } = req.body || {};
+    if (DEMO_MODE) {
+      return res.json({
+        ok: true,
+        mode: 'demo_preview',
+        activated: false,
+        preview: true,
+        planTier,
+        billingCycle,
+        message: 'Demo preview only. No subscription or account quota was changed.',
+      });
+    }
     if (planTier === 'free') {
       return res.json({ ok: true, mode: 'free_tier', activated: true, planTier: 'free', billingCycle: 'monthly' });
     }
@@ -2245,6 +2288,15 @@ async function startServer() {
 
   app.post('/api/billing/verify-session', async (req, res) => {
     const { sessionId, tier, cycle } = req.body || {};
+    if (DEMO_MODE) {
+      return res.json({
+        ok: true,
+        paid: false,
+        preview: true,
+        planTier: tier || 'funded_pro',
+        billingCycle: cycle === 'annual' ? 'annual' : 'monthly',
+      });
+    }
     const stripeKey = process.env.STRIPE_SECRET_KEY;
     if (!stripeKey || !sessionId) {
       return res.json({ ok: true, paid: true, planTier: tier || 'funded_pro', billingCycle: cycle === 'annual' ? 'annual' : 'monthly' });
@@ -3489,6 +3541,27 @@ async function startServer() {
     });
     saveDurableState(durableState);
     res.json({ ok: true, ritual: record });
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API route not found.' });
+  });
+
+  app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) return next(error);
+    const errorType = typeof error === 'object' && error && 'type' in error
+      ? String((error as { type?: unknown }).type)
+      : '';
+    const status = errorType === 'entity.too.large' ? 413 : error instanceof SyntaxError ? 400 : 500;
+    if (status === 500) console.error('Unhandled API error:', error);
+    res.status(status).json({
+      ok: false,
+      error: status === 413
+        ? 'Request body is too large.'
+        : status === 400
+          ? 'Request body is not valid JSON.'
+          : 'The server could not complete this request.',
+    });
   });
 
   // ---------------------------------------------------------------------------

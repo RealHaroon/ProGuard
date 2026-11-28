@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import { BookCheck, CheckCircle2, Clock, FileSearch, Plus, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
 import { isVerifiedWithinHours, parseVerifiedTimestampMs } from '../engine/copierAndDiscipline';
 import { nowVerifiedTimestampIso } from '../engine/defaultData';
@@ -81,7 +82,7 @@ export const RulesAndWatcherView: React.FC<RulesAndWatcherViewProps> = ({
 
   const refreshSnapshots = async () => {
     try {
-      const r = await fetch('/api/rules/snapshots');
+      const r = await apiFetch('/api/rules/snapshots');
       if (!r.ok) return;
       const d = await r.json();
       if (d?.snapshots) setSnapshots(d.snapshots);
@@ -130,7 +131,7 @@ export const RulesAndWatcherView: React.FC<RulesAndWatcherViewProps> = ({
             return true;
           })
           .map((r) => ({ firm: r.firm, sourceUrl: r.sourceUrl }));
-        const resp = await fetch('/api/rules/scan-all', {
+        const resp = await apiFetch('/api/rules/scan-all', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ firms: uniqueFirms }),
@@ -185,7 +186,7 @@ export const RulesAndWatcherView: React.FC<RulesAndWatcherViewProps> = ({
     setAiLoading(true);
     setAiError('');
     try {
-      const resp = await fetch('/api/ai/review-rules', {
+      const resp = await apiFetch('/api/ai/review-rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ firm: selectedFirm, added, removed }),

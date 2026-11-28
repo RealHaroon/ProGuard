@@ -4,6 +4,7 @@ import { User } from 'firebase/auth';
 import { resetPassword, registerWithEmail, signInWithEmail } from '../firebase';
 import { AuditLogRecord, BillingCycle, PlanTier, UserProfileRecord } from '../engine/types';
 import { formatTimeWithTz, useTimePrefs } from '../engine/timeFormat';
+import { apiFetch } from '../services/apiClient';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountBillingLegalViewProps {
@@ -121,7 +122,7 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
   const handleSelectPlan = async (planTier: PlanTier) => {
     setBillingMsg('');
     try {
-      const resp = await fetch('/api/billing/checkout', {
+      const resp = await apiFetch('/api/billing/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ planTier, billingCycle: cycle, email: user?.email || emailInput }),
@@ -129,6 +130,7 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
       const data = (await resp.json()) as {
         ok?: boolean;
         checkoutUrl?: string;
+        preview?: boolean;
         message?: string;
         error?: string;
       };
@@ -136,11 +138,14 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
         window.location.assign(data.checkoutUrl);
         return;
       }
+      if (data.preview) {
+        setBillingMsg(data.message || 'Plan preview only. Your current demo plan remains unchanged.');
+        return;
+      }
       onUpdatePlan(planTier, cycle);
       setBillingMsg(data.message || `Activated ${planTier.replace('_', ' ')} (${cycle}).`);
     } catch {
-      onUpdatePlan(planTier, cycle);
-      setBillingMsg(`Updated plan to ${planTier.replace('_', ' ')} (${cycle}).`);
+      setBillingMsg('Plan preview is temporarily unavailable. Your current demo plan was not changed.');
     }
   };
 
@@ -355,7 +360,7 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
                       : 'pg-btn-primary hover:opacity-90'
                   }`}
                 >
-                  {active ? 'Current Active Plan' : `Select ${plan.name}`}
+                  {active ? 'Current Demo Plan' : `Preview ${plan.name}`}
                 </button>
               </div>
             );

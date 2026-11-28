@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { DEMO_MODE } from '../config/runtime';
+import { apiFetch } from '../services/apiClient';
 import { Activity, AlertOctagon, Calculator, Check, Copy, Lock, Shield, Unlock, Webhook } from 'lucide-react';
 import {
   evaluateDiscipline,
@@ -100,7 +102,7 @@ export const CopierView: React.FC<CopierViewProps> = ({
   const [stressRootFilter, setStressRootFilter] = useState('ALL');
 
   // TradingView Webhook Tester state
-  const [tvSecret, setTvSecret] = useState('proguard-tv-secret');
+  const [tvSecret, setTvSecret] = useState('');
   const [tvResponse, setTvResponse] = useState<string>('');
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
@@ -215,7 +217,7 @@ export const CopierView: React.FC<CopierViewProps> = ({
   const handleTestWebhook = async () => {
     setTvResponse('Sending webhook through /api/webhook/tradingview...');
     try {
-      const resp = await fetch('/api/webhook/tradingview', {
+      const resp = await apiFetch('/api/webhook/tradingview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -251,7 +253,7 @@ export const CopierView: React.FC<CopierViewProps> = ({
   const handleRotateWebhookSecret = async () => {
     setRotatingSecret(true);
     try {
-      const resp = await fetch('/api/webhook/rotate-secret', {
+      const resp = await apiFetch('/api/webhook/rotate-secret', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -342,13 +344,14 @@ export const CopierView: React.FC<CopierViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeCopierMode('local')}
+                  disabled={DEMO_MODE}
                   className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap ${
                     copierMode === 'local'
                       ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
                       : 'text-slate-500'
                   }`}
                 >
-                  Local Bridge (&lt;1ms)
+                  {DEMO_MODE ? 'Local Bridge (Live Beta)' : 'Local Bridge (<1ms)'}
                 </button>
               </div>
               <Shield className="w-5 h-5 text-emerald-500 shrink-0" />

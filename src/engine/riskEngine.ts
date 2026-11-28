@@ -1,4 +1,5 @@
-import { AccountState, RiskLevel, Rules, TradingAccount } from './types';
+import { RiskLevel } from './types.ts';
+import type { AccountState, Rules, TradingAccount } from './types.ts';
 
 export const RISK_THRESHOLDS: Array<[number, RiskLevel]> = [
   [0.92, RiskLevel.HARD],

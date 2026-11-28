@@ -1,4 +1,4 @@
-import { AlertSeverity } from './types';
+import type { AlertSeverity } from './types.ts';
 
 let audioCtx: AudioContext | null = null;
 

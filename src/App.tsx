@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
+import { apiFetch } from './services/apiClient';
 import {
   BarChart3,
   BookCheck,
@@ -26,7 +26,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, ConnectionState, signInWithGoogle, signOutUser, testConnection } from './firebase';
+import { signInWithGoogle, signOutUser } from './firebase';
 import {
   DEFAULT_DISCIPLINE_RULES,
   DEFAULT_RISK_ALERT_RULES,
@@ -40,10 +40,10 @@ import {
   TODAY_ISO,
 } from './engine/defaultData';
 import { dispatchBrowserRiskNotification, playRiskAlertChime } from './engine/alertSound';
-import { evaluateCopierOrder, evaluateDiscipline } from './engine/copierAndDiscipline';
+import { evaluateDiscipline } from './engine/copierAndDiscipline';
 import { deriveSymbolPrices, getInstrumentSpec } from './engine/instruments';
 import { buildChainedLedger, computeEntryHash, GENESIS_HASH, sha256Hex, verifyLedgerChain } from './engine/ledger';
-import { calcUsage, SpeedTracker, stepAccountOnTick } from './engine/riskEngine';
+import { calcUsage, SpeedTracker } from './engine/riskEngine';
 import { formatEtHmInPrefs, formatTime12h, useTimePrefs } from './engine/timeFormat';
 import {
   AccountTemplateBinding,
@@ -85,14 +85,15 @@ import {
   appendAuditLogCloud,
   appendLedgerEntryCloud,
   createPayoutCloud,
-  ensureUserProfile,
   saveAccountCloud,
   saveFirmRuleCloud,
   saveShareLinkCloud,
-  subscribeUserWorkspace,
   updateUserProfileCloud,
 } from './services/firestoreSync';
 import { brokerExecutionRouter, getBrokerConnector } from './services/brokerAdapters';
+import { orderService } from './services/orderService';
+import { riskService } from './services/riskService';
+import { useFirestoreConnection, useOwnerWorkspace } from './hooks/useOwnerWorkspace';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { TimezoneClockMenu } from './components/TimezoneClockMenu';
@@ -116,6 +117,7 @@ import { ImmutableAuditLogView } from './components/ImmutableAuditLogView';
 import { NewsAgentsView } from './components/NewsAgentsView';
 import { TradeZellaJournalView } from './components/TradeZellaJournalView';
 import { DailySessionRitualModal } from './components/DailySessionRitualModal';
+import { DemoSafetyProvider, useDemoSafety } from './providers/DemoSafetyProvider';
 
 function getTodayDateKeyInTz(timeZone: string): string {
   try {
@@ -370,7 +372,8 @@ const NAV_ITEMS: Array<{
   },
 ];
 
-export default function App() {
+function ProGuardApp() {
+  const { demoMode, marketDataLabel } = useDemoSafety();
   const timePrefs = useTimePrefs();
   const [dayClockMs, setDayClockMs] = useState(() => Date.now());
   const todayDateKey = (() => {
@@ -400,8 +403,6 @@ export default function App() {
   const [sessionLockoutUntilMs, setSessionLockoutUntilMs] = useState<number | null>(null);
 
   // Firebase Auth + Firestore state
-  const [user, setUser] = useState<User | null>(null);
-  const [firestoreStatus, setFirestoreStatus] = useState<ConnectionState>('checking');
   const [profile, setProfile] = useState<UserProfileRecord>({
     uid: 'local-session',
     email: '',
@@ -425,6 +426,8 @@ export default function App() {
   const [marketPrice, setMarketPrice] = useState(21000.0);
   const [esPrice, setEsPrice] = useState(5980.0);
   const [streaming, setStreaming] = useState(true);
+  const [marketDataSource, setMarketDataSource] = useState(marketDataLabel);
+  const [lastMarketTickIso, setLastMarketTickIso] = useState(() => new Date().toISOString());
   const [regime, setRegime] = useState<'normal' | 'trend_up' | 'flash_drop' | 'volatile'>('normal');
   const [priceHistory, setPriceHistory] = useState<Array<{ ts: number; price: number }>>([
     { ts: Date.now() - 4000, price: 20998.5 },
@@ -531,6 +534,28 @@ export default function App() {
   const [immutableAuditBrokenIndex, setImmutableAuditBrokenIndex] = useState<number | null>(null);
   const [immutableAuditHeadHash, setImmutableAuditHeadHash] = useState(GENESIS_HASH);
   const [immutableAuditSavedUsd, setImmutableAuditSavedUsd] = useState(0);
+  const firestoreStatus = useFirestoreConnection();
+  const user = useOwnerWorkspace({
+    onIdentity: (owner) => setProfile((prev) => ({
+      ...prev,
+      uid: owner.uid,
+      email: owner.email || '',
+      displayName: owner.displayName || owner.email || 'ProGuard Trader',
+    })),
+    onProfile: (value) => setProfile((prev) => ({ ...prev, ...value })),
+    onAccounts: setAccounts,
+    onLedger: (cloudLedger) => {
+      setLedger(cloudLedger);
+      setOriginalLedgerSnapshot(cloudLedger);
+      void verifyLedgerChain(cloudLedger).then((result) => {
+        setChainValid(result.valid);
+        setBrokenIndex(result.brokenIndex);
+        setHeadHash(result.headHash);
+      });
+    },
+    onPayouts: setPayouts,
+    onFirmRules: setFirmRules,
+  });
 
   useEffect(() => {
     riskTemplatesRef.current = riskTemplates;
@@ -608,7 +633,7 @@ export default function App() {
 
   const fetchImmutableAuditLog = useCallback(async () => {
     try {
-      const resp = await fetch('/api/audit-log');
+      const resp = await apiFetch('/api/audit-log');
       if (!resp.ok) return;
       const d = (await resp.json()) as {
         ok?: boolean;
@@ -644,7 +669,7 @@ export default function App() {
       source?: ImmutableAuditEntry['source'];
     }) => {
       try {
-        const resp = await fetch('/api/audit-log', {
+        const resp = await apiFetch('/api/audit-log', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(input),
@@ -693,7 +718,7 @@ export default function App() {
       setDailyRitual(null);
     }
 
-    fetch(`/api/daily-ritual?dateKey=${encodeURIComponent(todayDateKey)}`)
+    apiFetch(`/api/daily-ritual?dateKey=${encodeURIComponent(todayDateKey)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d: { ok?: boolean; ritual?: DailySessionRitualRecord | null } | null) => {
         if (cancelled) return;
@@ -723,7 +748,7 @@ export default function App() {
 
   const handleLockDailySession = useCallback(
     async (payload: Omit<DailySessionRitualRecord, 'lockedAtIso'>) => {
-      const resp = await fetch('/api/daily-ritual/lock', {
+      const resp = await apiFetch('/api/daily-ritual/lock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -880,7 +905,7 @@ export default function App() {
   // Boot: test Firestore connection, initialize SHA-256 ledger, sync live economic calendar, hydrate Risk Templates + Audit Log
   const syncLiveCalendar = useCallback(async (force = false) => {
     try {
-      const resp = await fetch(`/api/calendar/live${force ? '?force=1' : ''}`);
+      const resp = await apiFetch(`/api/calendar/live${force ? '?force=1' : ''}`);
       if (resp.ok) {
         const data = await resp.json();
         if (Array.isArray(data.events) && data.events.length > 0) {
@@ -894,7 +919,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    testConnection().then(setFirestoreStatus);
     buildChainedLedger(INITIAL_RAW_TRADES).then((built) => {
       setLedger(built);
       setOriginalLedgerSnapshot(built);
@@ -902,7 +926,7 @@ export default function App() {
     });
     void syncLiveCalendar(false);
     void fetchImmutableAuditLog();
-    fetch('/api/risk-templates')
+    apiFetch('/api/risk-templates')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.ok) {
@@ -913,7 +937,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-    fetch('/api/alerts/config')
+    apiFetch('/api/alerts/config')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && (d.webhookConfigured || d.telegramConfigured || d.smsPhoneNumber)) {
@@ -927,7 +951,7 @@ export default function App() {
       const sessionId = params.get('session_id') || '';
       const tier = (params.get('tier') || 'funded_pro') as PlanTier;
       const cycle = (params.get('cycle') === 'annual' ? 'annual' : 'monthly') as BillingCycle;
-      fetch('/api/billing/verify-session', {
+      apiFetch('/api/billing/verify-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId, tier, cycle }),
@@ -947,7 +971,7 @@ export default function App() {
   // Keep server-side Cloud Enforcer synced with live account positions & limits
   useEffect(() => {
     const syncTimer = window.setTimeout(() => {
-      void fetch('/api/cloud-enforcer/sync', {
+      void apiFetch('/api/cloud-enforcer/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -975,47 +999,6 @@ export default function App() {
     }, 350);
     return () => window.clearTimeout(syncTimer);
   }, [accounts]);
-
-  // Auth listener + Firestore workspace subscriptions
-  useEffect(() => {
-    let unsubWorkspace: (() => void) | null = null;
-    const unsubAuth = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      if (unsubWorkspace) {
-        unsubWorkspace();
-        unsubWorkspace = null;
-      }
-      if (u && u.emailVerified) {
-        setProfile((prev) => ({
-          ...prev,
-          uid: u.uid,
-          email: u.email || '',
-          displayName: u.displayName || u.email || 'ProGuard Trader',
-        }));
-        await ensureUserProfile(u.uid, u.email || 'trader@proguard.app', u.displayName || 'ProGuard Trader');
-        unsubWorkspace = subscribeUserWorkspace(u.uid, {
-          onProfile: (p) => setProfile((prev) => ({ ...prev, ...p })),
-          onAccounts: (cloudAccts) => setAccounts(cloudAccts),
-          onLedger: (cloudLedger) => {
-            if (cloudLedger.length === 0) return;
-            setLedger(cloudLedger);
-            setOriginalLedgerSnapshot(cloudLedger);
-            verifyLedgerChain(cloudLedger).then((res) => {
-              setChainValid(res.valid);
-              setBrokenIndex(res.brokenIndex);
-              setHeadHash(res.headHash);
-            });
-          },
-          onPayouts: (cloudPayouts) => setPayouts(cloudPayouts),
-          onFirmRules: (cloudRules) => setFirmRules(cloudRules),
-        });
-      }
-    });
-    return () => {
-      unsubAuth();
-      if (unsubWorkspace) unsubWorkspace();
-    };
-  }, []);
 
   const recordAudit = useCallback(
     (category: AuditLogRecord['category'], summary: string, latencyUs?: number) => {
@@ -1059,9 +1042,11 @@ export default function App() {
 
   // Process a market price tick through RiskEngine
   const applyMarketTick = useCallback(
-    (nextPx: number, nextEs?: number, tickLatencyUs?: number) => {
+    (nextPx: number, nextEs?: number, tickLatencyUs?: number, source?: string) => {
       const now = Date.now();
       setMarketPrice(nextPx);
+      setLastMarketTickIso(new Date(now).toISOString());
+      if (source) setMarketDataSource(source.replace(/[_-]+/g, ' ').toUpperCase());
       if (nextEs !== undefined) setEsPrice(nextEs);
       setPriceHistory((prev) => [...prev.slice(-79), { ts: now, price: nextPx }]);
       if (tickLatencyUs !== undefined) {
@@ -1247,7 +1232,7 @@ export default function App() {
           }
         }
 
-        const res = stepAccountOnTick(acct, acctPx);
+        const res = riskService.evaluateTick(acct, acctPx);
         totalEq += res.updated.state.equity;
         totalDayStart += res.updated.state.dayStartBalance;
 
@@ -1423,7 +1408,7 @@ export default function App() {
           );
         }
         if (alertWebhookUrlRef.current || externalAlertsReady) {
-          void fetch('/api/alerts/dispatch', {
+          void apiFetch('/api/alerts/dispatch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1462,7 +1447,7 @@ export default function App() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'tick' && streamingRef.current) {
-          applyMarketTick(msg.price, msg.esPrice, msg.latencyUs);
+          applyMarketTick(msg.price, msg.esPrice, msg.latencyUs, msg.source);
         } else if (msg.type === 'webhook_order' && msg.order) {
           const o: OrderRequest = {
             id: msg.order.id,
@@ -1517,7 +1502,7 @@ export default function App() {
 
     const hb = window.setInterval(() => {
       const openCount = accountsRef.current.filter((a) => a.position !== 0).length;
-      fetch('/api/watchdog/heartbeat', {
+      apiFetch('/api/watchdog/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ openPositionsCount: openCount }),
@@ -1578,7 +1563,7 @@ export default function App() {
             const smsKey = `${al.id}:sms`;
             if (!dispatchedEscalationsRef.current.has(smsKey)) {
               dispatchedEscalationsRef.current.add(smsKey);
-              void fetch('/api/alerts/dispatch', {
+              void apiFetch('/api/alerts/dispatch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'sms' }),
@@ -1590,7 +1575,7 @@ export default function App() {
             const callKey = `${al.id}:call`;
             if (!dispatchedEscalationsRef.current.has(callKey)) {
               dispatchedEscalationsRef.current.add(callKey);
-              void fetch('/api/alerts/dispatch', {
+              void apiFetch('/api/alerts/dispatch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'call' }),
@@ -1819,7 +1804,7 @@ export default function App() {
   const handleToggleTemplateSessionLock = useCallback(
     async (locked: boolean, resetWindow = false) => {
       try {
-        const resp = await fetch('/api/risk-templates/session-state', {
+        const resp = await apiFetch('/api/risk-templates/session-state', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ locked, resetWindow }),
@@ -1845,7 +1830,7 @@ export default function App() {
     async (tpl: RiskTemplate): Promise<{ ok: boolean; error?: string }> => {
       try {
         const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
-        const resp = await fetch('/api/risk-templates/save', {
+        const resp = await apiFetch('/api/risk-templates/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ template: tpl, activeAccountIds: activeIds }),
@@ -1869,7 +1854,7 @@ export default function App() {
   const handleDeleteRiskTemplate = useCallback(
     async (templateId: string): Promise<{ ok: boolean; error?: string }> => {
       try {
-        const resp = await fetch(`/api/risk-templates/${encodeURIComponent(templateId)}`, {
+        const resp = await apiFetch(`/api/risk-templates/${encodeURIComponent(templateId)}`, {
           method: 'DELETE',
         });
         const data = await resp.json();
@@ -1897,7 +1882,7 @@ export default function App() {
       if (!tpl) return { ok: false, applied: 0, blocked: accountIds.length, message: 'Template not found.' };
       const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
       try {
-        const resp = await fetch('/api/risk-templates/apply', {
+        const resp = await apiFetch('/api/risk-templates/apply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ templateId, accountIds, activeAccountIds: activeIds }),
@@ -1950,7 +1935,7 @@ export default function App() {
     async (accountIds: string[]): Promise<{ ok: boolean; message?: string }> => {
       const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
       try {
-        const resp = await fetch('/api/risk-templates/unapply', {
+        const resp = await apiFetch('/api/risk-templates/unapply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accountIds, activeAccountIds: activeIds }),
@@ -2000,7 +1985,7 @@ export default function App() {
     ]);
     setBanner({ text: 'Session reset. All accounts protected inside limits & templates unlocked.', tone: 'ok' });
     void handleToggleTemplateSessionLock(false, true);
-    void fetch('/api/feed/regime', {
+    void apiFetch('/api/feed/regime', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ regime: 'normal', price: 21000.0, streaming: true }),
@@ -2220,21 +2205,21 @@ export default function App() {
     }
     const t0 = performance.now();
     const currentSymbolPrices = deriveSymbolPrices(marketPrice, esPrice);
-    const { results, updatedAccounts } = evaluateCopierOrder(
+    const { results, updatedAccounts } = riskService.evaluateOrder({
       order,
       accounts,
-      economicEvents,
+      events: economicEvents,
       killSwitchLocked,
-      new Date().toISOString(),
+      nowIso: new Date().toISOString(),
       marketPrice,
-      currentSymbolPrices,
-      {
+      symbolPrices: currentSymbolPrices,
+      templateContext: {
         templates: riskTemplates,
         bindings: templateBindings,
         ledger,
         sessionStartMs,
-      }
-    );
+      },
+    });
     const gateUs = Math.max(0.4, Math.round((performance.now() - t0) * 1000 * 10) / 10);
     setLatency((prev) => ({
       count: prev.count + 1,
@@ -2244,8 +2229,6 @@ export default function App() {
       lastTickIso: new Date().toISOString(),
     }));
     setLastCopierResults(results);
-    accountsRef.current = updatedAccounts;
-    setAccounts(updatedAccounts);
 
     // Non-blocking concurrent fan-out via standard BrokerConnector router (Tradovate / Rithmic / multi-broker / Local Bridge)
     const allowedLegs = results
@@ -2255,16 +2238,77 @@ export default function App() {
         qty: r.qty,
         broker: accounts.find((a) => a.id === r.accountId)?.broker,
       }));
+    let executionPromise: ReturnType<typeof orderService.execute> | null = null;
     if (allowedLegs.length > 0) {
-      void brokerExecutionRouter.executeCopierOrder({
+      executionPromise = orderService.execute({
         order,
         copierMode,
         localBridgeUrl,
         legs: allowedLegs,
       });
-      if (!order.isExit && !sessionLockStarted) {
-        void handleToggleTemplateSessionLock(true, false);
-      }
+      void executionPromise.then((dispatchResult) => {
+        const confirmedAccountIds = new Set(dispatchResult.dispatches.map((dispatch) => dispatch.accountId));
+        const confirmedAccounts = accounts.map((account) =>
+          confirmedAccountIds.has(account.id)
+            ? updatedAccounts.find((updated) => updated.id === account.id) || account
+            : account
+        );
+        accountsRef.current = confirmedAccounts;
+        setAccounts(confirmedAccounts);
+        if (user && user.emailVerified) {
+          confirmedAccounts
+            .filter((account) => confirmedAccountIds.has(account.id))
+            .forEach((account) => void saveAccountCloud(user.uid, account, false));
+        }
+        const simulatedCount = dispatchResult.dispatches.filter(
+          (dispatch) => dispatch.confirmation === 'simulated_fill'
+        ).length;
+        const acknowledgedCount = dispatchResult.dispatches.length - simulatedCount;
+        if (!dispatchResult.ok) {
+          const failedCount = dispatchResult.failures?.length || allowedLegs.length;
+          setBanner({
+            text: dispatchResult.partial
+              ? `Partial dispatch: ${dispatchResult.dispatches.length} accepted, ${failedCount} failed.`
+              : `Order dispatch failed: ${dispatchResult.error || dispatchResult.failures?.[0]?.error || 'No broker acknowledgement.'}`,
+            tone: 'bad',
+          });
+          void recordImmutableAudit({
+            category: 'system',
+            outcome: 'blocked',
+            action: dispatchResult.partial ? 'Partial order dispatch' : 'Order dispatch failed',
+            reason: dispatchResult.error || dispatchResult.failures?.map((failure) => `${failure.accountId}: ${failure.error}`).join('; ') || 'No broker acknowledgement.',
+            symbol: order.symbol,
+            side: order.side,
+            qty: allowedLegs.reduce((sum, leg) => sum + leg.qty, 0),
+            latencyUs: dispatchResult.totalLatencyUs,
+            source: 'broker_adapter',
+          });
+        } else {
+          setBanner({
+            text: `${simulatedCount ? `${simulatedCount} simulated fill${simulatedCount === 1 ? '' : 's'}` : ''}${simulatedCount && acknowledgedCount ? '; ' : ''}${acknowledgedCount ? `${acknowledgedCount} sandbox broker acknowledgement${acknowledgedCount === 1 ? '' : 's'}` : ''}.`,
+            tone: 'ok',
+          });
+        }
+        for (const dispatch of dispatchResult.dispatches) {
+          void recordImmutableAudit({
+            category: 'order',
+            outcome: 'executed',
+            action: dispatch.confirmation === 'simulated_fill'
+              ? `Simulated fill ${order.side.toUpperCase()} ${order.symbol}`
+              : `Sandbox broker acknowledged ${order.side.toUpperCase()} ${order.symbol}`,
+            reason: `${dispatch.mode} via ${dispatch.transport}; source=${dispatch.executionSource}.`,
+            accountName: accounts.find((account) => account.id === dispatch.accountId)?.accountName,
+            symbol: order.symbol,
+            side: order.side,
+            qty: allowedLegs.find((leg) => leg.accountId === dispatch.accountId)?.qty,
+            latencyUs: dispatch.latencyUs,
+            source: 'broker_adapter',
+          });
+        }
+        if (dispatchResult.dispatches.length > 0 && !order.isExit && !sessionLockStarted) {
+          void handleToggleTemplateSessionLock(true, false);
+        }
+      });
     }
 
     // Permanently log every allowed/reduced order & blocked override into the Immutable Audit Log
@@ -2289,9 +2333,9 @@ export default function App() {
       } else {
         void recordImmutableAudit({
           category: 'order',
-          outcome: 'executed',
-          action: `${r.decision === 'reduce' ? 'Sized Down' : 'Executed'} ${order.side.toUpperCase()} ${order.symbol} x${r.qty}`,
-          reason: r.reason,
+          outcome: 'info',
+          action: `${r.decision === 'reduce' ? 'Sized Down' : 'Allowed'} ${order.side.toUpperCase()} ${order.symbol} x${r.qty}`,
+          reason: `${r.reason} Awaiting execution acknowledgement.`,
           accountName: r.accountName,
           firm: acct?.firm,
           symbol: order.symbol,
@@ -2303,15 +2347,15 @@ export default function App() {
       }
     }
 
-    if (user && user.emailVerified) {
-      updatedAccounts.forEach((a) => void saveAccountCloud(user.uid, a, false));
-    }
-
     // If exit closed trades, append verified trade records sequentially for every filled follower into the SHA-256 ledger
-    if (order.isExit) {
-      const filledExits = results.filter(
-        (r) => (r.decision === 'allow' || r.decision === 'reduce') && r.qty > 0
-      );
+    if (order.isExit && executionPromise) {
+      void executionPromise.then((dispatchResult) => {
+        const confirmedAccountIds = new Set(dispatchResult.dispatches.map((dispatch) => dispatch.accountId));
+        const filledExits = results.filter(
+          (r) => confirmedAccountIds.has(r.accountId)
+            && (r.decision === 'allow' || r.decision === 'reduce')
+            && r.qty > 0
+        );
       if (filledExits.length > 0) {
         const preOrderAccounts = accounts;
         void (async () => {
@@ -2352,6 +2396,7 @@ export default function App() {
           }
         })();
       }
+      });
     }
   };
 
@@ -2547,7 +2592,7 @@ export default function App() {
           })
           .map((r) => ({ firm: r.firm, sourceUrl: r.sourceUrl }));
 
-        const resp = await fetch('/api/rules/scan-all', {
+        const resp = await apiFetch('/api/rules/scan-all', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ firms: uniqueFirms }),
@@ -2693,7 +2738,7 @@ export default function App() {
     const losses = trades.filter((t) => t.netPnl < 0);
     const grossWin = wins.reduce((s, t) => s + t.netPnl, 0);
     const grossLoss = Math.abs(losses.reduce((s, t) => s + t.netPnl, 0));
-    void fetch('/api/share/publish', {
+    void apiFetch('/api/share/publish', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2747,7 +2792,7 @@ export default function App() {
     setShareAudit((prev) => [{ ts: Date.now(), linkId: id, action: 'revoke', scope: 'all', actor: profile.displayName }, ...prev]);
     const target = shareLinks.find((l) => l.id === id);
     if (target) {
-      void fetch(`/api/share/${encodeURIComponent(target.tokenHash)}/revoke`, { method: 'POST' }).catch(() => {});
+      void apiFetch(`/api/share/${encodeURIComponent(target.tokenHash)}/revoke`, { method: 'POST' }).catch(() => {});
       if (user && user.emailVerified) void saveShareLinkCloud(user.uid, target, true);
     }
   };
@@ -2771,10 +2816,31 @@ export default function App() {
   const activeNav = NAV_ITEMS.find((n) => n.key === activeTab) ?? NAV_ITEMS[0];
   const activeSection = NAV_SECTIONS.find((s) => s.key === activeNav.section) ?? NAV_SECTIONS[0];
   const sectionSubItems = NAV_ITEMS.filter((n) => n.section === activeSection.key);
+  const lastQuoteMs = Date.parse(lastMarketTickIso);
+  const quoteAgeSec = Number.isFinite(lastQuoteMs)
+    ? Math.max(0, Math.floor((dayClockMs - lastQuoteMs) / 1000))
+    : null;
+  const lastQuoteTime = Number.isFinite(lastQuoteMs)
+    ? new Date(lastQuoteMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : 'UNKNOWN';
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen bg-[#F5F4F0] dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex">
+      <div className="min-h-screen bg-[#F5F4F0] dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex pt-7">
+        {demoMode && (
+          <div
+            className="fixed inset-x-0 top-0 z-[70] h-7 bg-amber-400 text-amber-950 flex items-center justify-center gap-3 px-3 text-[11px] font-bold tracking-wide"
+            role="status"
+          >
+            <span>PROGUARD DEMO MODE</span>
+            <span aria-hidden="true">·</span>
+            <span>{marketDataSource}</span>
+            <span aria-hidden="true">·</span>
+            <span>QUOTE {lastQuoteTime} ({quoteAgeSec === null ? 'UNKNOWN AGE' : `${quoteAgeSec}s OLD`})</span>
+            <span aria-hidden="true">·</span>
+            <span>LIVE EXECUTION BLOCKED</span>
+          </div>
+        )}
         {/* Obsidian & Limestone Architectural Sidebar */}
         <aside className="hidden lg:flex lg:flex-col lg:w-68 lg:fixed lg:inset-y-0 border-r border-zinc-900/[0.08] dark:border-white/[0.08] bg-white/95 dark:bg-[#0C0C0F]">
           <div className="h-16 px-5 flex items-center justify-between border-b border-zinc-900/[0.08] dark:border-white/[0.08]">
@@ -3064,7 +3130,7 @@ export default function App() {
                 onSaveAlertWebhook={async (url, extra) => {
                   setAlertWebhookUrl(url);
                   try {
-                    const resp = await fetch('/api/alerts/config', {
+                    const resp = await apiFetch('/api/alerts/config', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -3087,7 +3153,7 @@ export default function App() {
                 onChangeRegime={(r) => {
                   setRegime(r);
                   setStreaming(true);
-                  void fetch('/api/feed/regime', {
+                  void apiFetch('/api/feed/regime', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ regime: r, streaming: true }),
@@ -3096,7 +3162,7 @@ export default function App() {
                 onToggleStream={() => {
                   const next = !streaming;
                   setStreaming(next);
-                  void fetch('/api/feed/regime', {
+                  void apiFetch('/api/feed/regime', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ streaming: next }),
@@ -3512,5 +3578,13 @@ export default function App() {
         <OfflineIndicator />
       </div>
     </ErrorBoundary>
+  );
+}
+
+export default function App() {
+  return (
+    <DemoSafetyProvider>
+      <ProGuardApp />
+    </DemoSafetyProvider>
   );
 }

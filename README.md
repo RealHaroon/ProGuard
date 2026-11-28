@@ -1,20 +1,66 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# ProGuard
 
-# Run and deploy your AI Studio app
+ProGuard is a prop-firm risk, trade-copying, and journaling demonstration built with React, TypeScript, Express, Firebase, and Vite. The current release is a **single-owner demo** intended for simulated and named broker sandbox environments. It is not approved for live trading.
 
-This contains everything you need to run your app locally.
+## Current Safety Boundary
 
-View your app in AI Studio: https://ai.studio/apps/806784d4-822c-4f0d-b0f9-674711bd0572
+- Demo Mode is enabled unless both server and client configuration explicitly disable it.
+- Live broker environments and direct local-bridge execution are blocked in Demo Mode.
+- Private API routes require a verified Firebase token matching the configured owner.
+- Billing controls are previews and do not activate subscriptions or quotas.
+- Market prices, fills, latency, and audit events shown by the demo may be simulated.
 
-## Run Locally
+See [Phase 1](./docs/roadmap/PHASE_1_SINGLE_USER_DEMO.md) for the active hardening checklist.
 
-**Prerequisites:**  Node.js
+## Local Setup
 
+Requirements: Node.js 22 or newer and a Firebase project configured for Authentication and Firestore.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+```bash
+npm install
+cp .env.example .env.local
+npm run dev
+```
+
+Configure these values in `.env.local`:
+
+```dotenv
+PROGUARD_DEMO_MODE=true
+VITE_PROGUARD_DEMO_MODE=true
+PROGUARD_OWNER_UID=your_verified_firebase_uid
+FIREBASE_PROJECT_ID=your_firebase_project_id
+TRADINGVIEW_WEBHOOK_SECRET=a_random_secret
+GEMINI_API_KEY=your_key_if_ai_features_are_needed
+```
+
+Use `PROGUARD_OWNER_EMAIL` in addition to, or instead of, the UID when appropriate.
+On the first verified owner sign-in, Demo Mode seeds empty Firestore account, payout, and firm-rule collections. Existing collections are never overwritten.
+
+## Verification
+
+```bash
+npm run test:core  # dependency-free core domain tests on Node 24+
+npm test           # complete TypeScript test suite after npm install
+npm run test:rules # execute the Dirty Dozen against the Firestore emulator
+npm run lint       # TypeScript checking
+npm run build      # production client build
+npm run reset:demo # back up local state and restore built-in demo seed data
+```
+
+## Structure
+
+- `src/components/`: application views and interaction flows.
+- `src/engine/`: risk, copier, ledger, templates, parsing, and time logic.
+- `src/services/`: Firebase synchronization, API client, and browser broker routing.
+- `src/hooks/`: owner-workspace synchronization and reusable React behavior.
+- `server/routes/`: extracted HTTP route modules.
+- `server/`: server adapters, authentication, validation, persistent demo state, AI, and news services.
+- `tests/`: automated domain and safety tests.
+- `docs/roadmap/`: staged path from the current demo to production.
+
+Use the [single-user demo script](./docs/DEMO_SCRIPT.md) for a repeatable walkthrough and failure checks.
+For a containerized hosted demo, follow the [hosting guide](./docs/HOSTING.md).
+
+## Data and Execution Authority
+
+Read [Demo State Authority](./docs/architecture/DEMO_STATE_AUTHORITY.md) before changing account, order, position, billing, or audit behavior.

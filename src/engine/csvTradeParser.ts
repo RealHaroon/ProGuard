@@ -1,11 +1,11 @@
-import { TODAY_ISO } from './defaultData';
-import { getInstrumentSpec } from './instruments';
-import {
+import { TODAY_ISO } from './defaultData.ts';
+import { getInstrumentSpec } from './instruments.ts';
+import type {
   LedgerEntryRecord,
   TradeEmotion,
   TradeGrade,
   TradeMistakeTag,
-} from './types';
+} from './types.ts';
 
 export type CsvBrokerPreset =
   | 'auto'
@@ -288,7 +288,7 @@ export function parseCsvNumber(raw: string | undefined): number | undefined {
 }
 
 export function normalizeTradingSymbol(raw: string): string {
-  const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9./-]/g, '');
+  const clean = raw.trim().toUpperCase().replace(/^\//, '').replace(/[^A-Z0-9./-]/g, '');
   if (!clean) return 'NQ';
   // Strip futures contract month/year codes like NQH5, MNQZ24, ESZ2025, CLF26
   const futuresMatch = clean.match(/^([A-Z]{1,4})[FGHJKMNQUVXZ]\d{1,4}$/);

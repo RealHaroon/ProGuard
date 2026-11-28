@@ -1,22 +1,21 @@
-import { calcUsage, levelFor } from './riskEngine';
-import { getInstrumentSpec, INSTRUMENTS } from './instruments';
-import { formatHour12h } from './timeFormat';
+import { calcUsage, levelFor } from './riskEngine.ts';
+import { getInstrumentSpec, INSTRUMENTS } from './instruments.ts';
+import { formatHour } from './clockFormat.ts';
 import {
-  AccountTemplateBinding,
   computeAccountSessionStats,
   evaluateAccountTemplateGate,
-  RiskTemplate,
-} from './riskTemplates';
-import {
+} from './riskTemplates.ts';
+import type { AccountTemplateBinding, RiskTemplate } from './riskTemplates.ts';
+import { RiskLevel } from './types.ts';
+import type {
   CopierAccountResult,
   DisciplineRules,
   EconomicEvent,
   FirmRuleRecord,
   LedgerEntryRecord,
   OrderRequest,
-  RiskLevel,
   TradingAccount,
-} from './types';
+} from './types.ts';
 
 export const ROOT_MAP: Record<string, string> = {
   ...Object.fromEntries(INSTRUMENTS.map((i) => [i.symbol, i.root])),
@@ -500,7 +499,7 @@ export function analyzeJournal(entries: LedgerEntryRecord[], maxTradesPerDay = 8
   for (const t of trades) {
     const setup = t.setup || 'Untagged';
     (bySetup[setup] ||= []).push(t);
-    const hr = formatHour12h(new Date(t.exitTime).getUTCHours());
+    const hr = formatHour(new Date(t.exitTime).getUTCHours());
     (byHour[hr] ||= []).push(t);
     const day = t.exitTime.slice(0, 10);
     (byDay[day] ||= []).push(t);

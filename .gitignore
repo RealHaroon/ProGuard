@@ -5,6 +5,8 @@ coverage/
 .DS_Store
 *.log
 .proguard-server-state.json
+.proguard-server-state.json.backup.*
 .propguard-server-state.json
+.propguard-server-state.json.backup.*
 .env*
 !.env.example

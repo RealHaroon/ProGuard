@@ -5,11 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "start": "node --experimental-transform-types server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "test:core": "node --experimental-transform-types --test tests/risk-engine.test.ts tests/ledger.test.ts tests/csv-parser.test.ts tests/copier.test.ts tests/demo-mode.test.ts tests/request-validation.test.ts tests/clock-format.test.ts tests/risk-templates.test.ts",
+    "test:rules:node": "tsx --test firestore.rules.test.ts",
+    "test:rules": "firebase emulators:exec --project proguard-rules-test --only firestore \"npm run test:rules:node\"",
+    "reset:demo": "tsx server/resetDemoState.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -37,6 +42,8 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "@types/express": "^4.17.21",
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase-tools": "^15.37.0"
   }
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import {
   Award,
   BookOpen,
@@ -486,7 +487,7 @@ export const TradeZellaJournalView: React.FC<TradeZellaJournalViewProps> = ({
     setCoachError('');
     try {
       const analysis = analyzeJournal(ledger, 8);
-      const resp = await fetch('/api/ai/weekly-coach', {
+      const resp = await apiFetch('/api/ai/weekly-coach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ analysis }),

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import {
   Activity,
   AlertTriangle,
@@ -146,7 +147,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
 
   const fetchNewsState = async () => {
     try {
-      const resp = await fetch('/api/news-agents/state');
+      const resp = await apiFetch('/api/news-agents/state');
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       setRoster(Array.isArray(data.roster) ? data.roster : []);
@@ -194,7 +195,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
     toggleAgentId?: NewsAgentId;
   }) => {
     try {
-      const resp = await fetch('/api/news-agents/config', {
+      const resp = await apiFetch('/api/news-agents/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -219,7 +220,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
     setStatusBanner(null);
 
     try {
-      const resp = await fetch('/api/news-agents/scan', {
+      const resp = await apiFetch('/api/news-agents/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentId }),
@@ -249,7 +250,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
     setAskingCustom(true);
     setStatusError(null);
     try {
-      const resp = await fetch('/api/news-agents/ask', {
+      const resp = await apiFetch('/api/news-agents/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -277,7 +278,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
 
   const handlePinBlackout = async (item: NewsIntelligenceItem) => {
     try {
-      const resp = await fetch('/api/news-agents/pin-blackout', {
+      const resp = await apiFetch('/api/news-agents/pin-blackout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ itemId: item.id }),
@@ -305,7 +306,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
   };
 
   const handleClearFeed = async () => {
-    await fetch('/api/news-agents/clear', { method: 'POST' });
+    await apiFetch('/api/news-agents/clear', { method: 'POST' });
     setItems([]);
     setCustomQueries([]);
     setStatusBanner('Cleared archived news wire items.');
@@ -320,7 +321,7 @@ export const NewsAgentsView: React.FC<NewsAgentsViewProps> = ({
     audioRef.current?.pause();
     setSpeakingId(id);
     try {
-      const resp = await fetch('/api/gemini/speak', {
+      const resp = await apiFetch('/api/ai/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: textToSpeak.slice(0, 900) }),

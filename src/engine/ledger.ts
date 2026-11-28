@@ -1,4 +1,4 @@
-import { LedgerEntryRecord } from './types';
+import type { LedgerEntryRecord } from './types.ts';
 
 export const GENESIS_HASH = '0'.repeat(64);
 

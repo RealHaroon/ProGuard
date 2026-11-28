@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import {
   AlertTriangle,
   Bot,
@@ -227,7 +228,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
 
   const fetchTeamState = async () => {
     try {
-      const resp = await fetch('/api/agents/state');
+      const resp = await apiFetch('/api/agents/state');
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       setRoster(Array.isArray(data.roster) ? data.roster : []);
@@ -269,7 +270,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
 
   // Push fresh workspace metrics into server autopilot context when mounted or changed
   useEffect(() => {
-    void fetch('/api/agents/autopilot', {
+    void apiFetch('/api/agents/autopilot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspaceSnapshot }),
@@ -286,7 +287,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
     if (patch.autopilotUseAi !== undefined) setAutopilotUseAi(patch.autopilotUseAi);
 
     try {
-      const resp = await fetch('/api/agents/autopilot', {
+      const resp = await apiFetch('/api/agents/autopilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...patch, workspaceSnapshot }),
@@ -312,7 +313,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
     setStatusError(null);
     setStatusBanner(null);
     try {
-      const resp = await fetch('/api/agents/run-single', {
+      const resp = await apiFetch('/api/agents/run-single', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -356,7 +357,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
     setStatusError(null);
     setStatusBanner(null);
     try {
-      const resp = await fetch('/api/agents/run-team', {
+      const resp = await apiFetch('/api/agents/run-team', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -381,7 +382,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
   };
 
   const handleClearReports = async () => {
-    await fetch('/api/agents/clear-reports', { method: 'POST' });
+    await apiFetch('/api/agents/clear-reports', { method: 'POST' });
     setReports([]);
     setStatusBanner('Cleared archived deliverables.');
   };
@@ -458,7 +459,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
         .map((line) => line.trim())
         .filter(Boolean);
       const iso = new Date(newMeetingWhen).toISOString();
-      const resp = await fetch('/api/agents/meetings', {
+      const resp = await apiFetch('/api/agents/meetings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -492,7 +493,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
     setMeetingBusy(true);
     setStatusError(null);
     try {
-      const resp = await fetch(`/api/agents/meetings/${encodeURIComponent(selectedMeeting.id)}/converse`, {
+      const resp = await apiFetch(`/api/agents/meetings/${encodeURIComponent(selectedMeeting.id)}/converse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -518,7 +519,7 @@ export const AgentTeamView: React.FC<AgentTeamViewProps> = ({
   const handleUpdateMeetingStatus = async (status: 'scheduled' | 'in_session' | 'completed') => {
     if (!selectedMeeting) return;
     try {
-      const resp = await fetch(`/api/agents/meetings/${encodeURIComponent(selectedMeeting.id)}`, {
+      const resp = await apiFetch(`/api/agents/meetings/${encodeURIComponent(selectedMeeting.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),

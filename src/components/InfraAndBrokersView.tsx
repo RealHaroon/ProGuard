@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { DEMO_MODE } from '../config/runtime';
+import { apiFetch } from '../services/apiClient';
 import {
   CheckCircle2,
   Cloud,
@@ -71,6 +73,11 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const [rithmicGatewayUrl, setRithmicGatewayUrl] = useState('wss://rituz00100.rithmic.com:443');
   const [brokerMsg, setBrokerMsg] = useState('Active adapter: Simulated Execution Engine (zero-risk paper mode)');
   const [brokerBusy, setBrokerBusy] = useState(false);
+  const availableBrokerAdapters = DEMO_MODE
+    ? BROKER_ADAPTER_REGISTRY.filter((adapter) =>
+        ['Simulated', 'TradovateDemo', 'Rithmic'].includes(adapter.kind)
+      )
+    : BROKER_ADAPTER_REGISTRY;
 
   // Per-account independent broker binding state (#12)
   const [bindAccountId, setBindAccountId] = useState(accounts[0]?.id ?? '');
@@ -87,7 +94,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const [batchRunning, setBatchRunning] = useState(false);
 
   const activeAdapterMeta =
-    BROKER_ADAPTER_REGISTRY.find((b) => b.kind === env) ?? BROKER_ADAPTER_REGISTRY[0];
+    availableBrokerAdapters.find((b) => b.kind === env) ?? availableBrokerAdapters[0];
 
   // Spec 8.2 Watchdog & Spec 8.3 Security Audit + Cloud-Independent Enforcer
   const [watchdogArmed, setWatchdogArmed] = useState(true);
@@ -125,9 +132,9 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const fetchAudit = async () => {
     try {
       const [auditResp, sessResp, cloudResp] = await Promise.all([
-        fetch('/api/security/audit'),
-        fetch('/api/brokers/sessions'),
-        fetch('/api/cloud-enforcer/status'),
+        apiFetch('/api/security/audit'),
+        apiFetch('/api/brokers/sessions'),
+        apiFetch('/api/cloud-enforcer/status'),
       ]);
       if (auditResp.ok) {
         const data = await auditResp.json();
@@ -163,7 +170,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const handleToggleTerminalDisconnect = async (forceConnected?: boolean) => {
     setCloudBusy(true);
     try {
-      await fetch('/api/cloud-enforcer/simulate-terminal-close', {
+      await apiFetch('/api/cloud-enforcer/simulate-terminal-close', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -181,7 +188,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const handleRunCloudSweepNow = async () => {
     setCloudBusy(true);
     try {
-      await fetch('/api/cloud-enforcer/enforce-now', { method: 'POST' });
+      await apiFetch('/api/cloud-enforcer/enforce-now', { method: 'POST' });
       await fetchAudit();
       onRefreshImmutableAudit?.();
     } finally {
@@ -219,7 +226,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
               bridgeUrl,
             };
 
-      const resp = await fetch(endpoint, {
+      const resp = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -249,13 +256,14 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
     if (!acct) return;
     setBindStatus(`Binding ${acct.accountName} to ${env}...`);
     try {
-      const resp = await fetch('/api/brokers/account/bind', {
+      const resp = await apiFetch('/api/brokers/account/bind', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           tradingAccountId: acct.id,
           accountName: acct.accountName,
           environment: env,
+          rithmicEnvironment: env === 'Rithmic' ? rithmicEnv : undefined,
           accountSpec: accountSpec || acct.id,
           accountId,
           accessToken,
@@ -316,7 +324,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
     setBatchRunning(true);
     try {
       const results = await Promise.all(
-        BROKER_ADAPTER_REGISTRY.map(async (b) => {
+        availableBrokerAdapters.map(async (b) => {
           const report = await getBrokerConnector(b.kind).runConformance();
           const totalUs = Math.round((report.steps || []).reduce((s, x) => s + x.us, 0));
           return {
@@ -343,7 +351,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
   const handleWatchdogHeartbeat = async (armed: boolean, nextGraceSec = graceSec) => {
     setWatchdogArmed(armed);
     setGraceSec(nextGraceSec);
-    await fetch('/api/watchdog/heartbeat', {
+    await apiFetch('/api/watchdog/heartbeat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ armed, graceSec: nextGraceSec }),
@@ -355,7 +363,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
     setWdTesting(true);
     setWdTestMsg('');
     try {
-      const resp = await fetch('/api/watchdog/test-flatten', { method: 'POST' });
+      const resp = await apiFetch('/api/watchdog/test-flatten', { method: 'POST' });
       const data = await resp.json();
       if (resp.ok && data.ok) {
         setWdTestMsg(`Executed fail-safe flatten across active sessions in ${data.latencyUs} us.`);
@@ -503,16 +511,18 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
           <div className="flex items-center gap-2">
             <Key className="w-4 h-4 text-emerald-500" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Multi-Broker Execution Adapter (All 24 Platforms)
+              Multi-Broker Execution Adapter {DEMO_MODE ? '(Demo/Sandbox Only)' : '(All Platforms)'}
             </h2>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Tokens are encrypted in server RAM via AES-256-GCM and never stored in browser localStorage. Always verify on Demo before Live.
+            {DEMO_MODE
+              ? 'Demo Mode blocks live broker environments and local workstation execution.'
+              : 'Tokens are encrypted in server RAM and never stored in browser localStorage.'}
           </p>
 
           <form onSubmit={(e) => void handleConnectBroker(e)} className="space-y-3 text-xs">
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-              {BROKER_ADAPTER_REGISTRY.map((adapter) => (
+              {availableBrokerAdapters.map((adapter) => (
                 <button
                   key={adapter.kind}
                   type="button"
@@ -578,7 +588,7 @@ export const InfraAndBrokersView: React.FC<InfraAndBrokersViewProps> = ({
                           className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#18181C] px-2.5 py-1.5 text-slate-900 dark:text-white"
                         >
                           <option value="RithmicPaper">Rithmic Paper Trading</option>
-                          <option value="RithmicLive">Rithmic Live Plant</option>
+                          {!DEMO_MODE && <option value="RithmicLive">Rithmic Live Plant</option>}
                         </select>
                       </div>
                       <div>

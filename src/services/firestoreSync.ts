@@ -2,6 +2,8 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -10,6 +12,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import { INITIAL_ACCOUNTS, INITIAL_PAYOUTS, REAL_FIRM_RULEBOOK } from '../engine/defaultData';
 import {
   AuditLogRecord,
   BillingCycle,
@@ -24,6 +27,29 @@ import {
 
 function cleanId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
+}
+
+export async function ensureDemoWorkspaceSeed(uid: string): Promise<void> {
+  const isEmpty = async (collectionName: string) => {
+    const snapshot = await getDocs(
+      query(collection(db, 'users', uid, collectionName), where('ownerId', '==', uid), limit(1))
+    );
+    return snapshot.empty;
+  };
+
+  try {
+    if (await isEmpty('accounts')) {
+      for (const account of INITIAL_ACCOUNTS) await saveAccountCloud(uid, account, true);
+    }
+    if (await isEmpty('payouts')) {
+      for (const payout of INITIAL_PAYOUTS) await createPayoutCloud(uid, payout);
+    }
+    if (await isEmpty('firmRules')) {
+      for (const rule of REAL_FIRM_RULEBOOK) await saveFirmRuleCloud(uid, rule, true);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/demo-seed`);
+  }
 }
 
 export async function ensureUserProfile(
@@ -311,7 +337,6 @@ export function subscribeUserWorkspace(
   const unsubAccounts = onSnapshot(
     query(collection(db, 'users', uid, 'accounts'), where('ownerId', '==', uid)),
     (snap) => {
-      if (snap.empty) return;
       const list: TradingAccount[] = snap.docs.map((docSnap) => {
         const d = docSnap.data();
         return {
@@ -360,7 +385,6 @@ export function subscribeUserWorkspace(
   const unsubLedger = onSnapshot(
     query(collection(db, 'users', uid, 'ledger'), where('ownerId', '==', uid)),
     (snap) => {
-      if (snap.empty) return;
       const list: LedgerEntryRecord[] = snap.docs
         .map((docSnap) => {
           const d = docSnap.data();
@@ -402,7 +426,6 @@ export function subscribeUserWorkspace(
   const unsubPayouts = onSnapshot(
     query(collection(db, 'users', uid, 'payouts'), where('ownerId', '==', uid)),
     (snap) => {
-      if (snap.empty) return;
       const list: PayoutRecord[] = snap.docs.map((docSnap) => {
         const d = docSnap.data();
         return {
@@ -423,7 +446,6 @@ export function subscribeUserWorkspace(
   const unsubRules = onSnapshot(
     query(collection(db, 'users', uid, 'firmRules'), where('ownerId', '==', uid)),
     (snap) => {
-      if (snap.empty) return;
       const list: FirmRuleRecord[] = snap.docs.map((docSnap) => {
         const d = docSnap.data();
         return {

@@ -1,4 +1,4 @@
-import {
+import type {
   DisciplineRules,
   EconomicEvent,
   FirmRuleRecord,
@@ -7,7 +7,7 @@ import {
   RiskAlertRule,
   TradeAnnotation,
   TradingAccount,
-} from './types';
+} from './types.ts';
 
 export const TODAY_ISO = '2026-11-23';
 export const RULE_FRESHNESS_HOURS = 1;

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import { BrainCircuit, DollarSign, FileUp, NotebookPen, Plus, Sparkles, TrendingUp } from 'lucide-react';
 import {
   analyzeJournal,
@@ -252,7 +253,7 @@ export const JournalAndPayoutsView: React.FC<JournalAndPayoutsViewProps> = ({
     setCoachLoading(true);
     setCoachError('');
     try {
-      const resp = await fetch('/api/ai/weekly-coach', {
+      const resp = await apiFetch('/api/ai/weekly-coach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ analysis }),

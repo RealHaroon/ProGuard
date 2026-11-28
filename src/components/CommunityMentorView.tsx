@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import {
   CheckCircle2,
   Circle,
@@ -93,9 +94,9 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     void (async () => {
       try {
         const [pResp, tResp, mResp] = await Promise.all([
-          fetch('/api/community/posts'),
-          fetch('/api/support/tickets'),
-          fetch('/api/mentor/cohort'),
+          apiFetch('/api/community/posts'),
+          apiFetch('/api/support/tickets'),
+          apiFetch('/api/mentor/cohort'),
         ]);
         if (pResp.ok) {
           const d = await pResp.json();
@@ -170,7 +171,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     if (!studentToken.trim()) return;
     setStudentStatus('Fetching student verified record...');
     try {
-      const resp = await fetch(`/api/share/${encodeURIComponent(studentToken.trim())}`);
+      const resp = await apiFetch(`/api/share/${encodeURIComponent(studentToken.trim())}`);
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
         setStudentStatus(data.error || `HTTP ${resp.status}`);
@@ -194,7 +195,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     if (!studentToken.trim()) return;
     setStudentStatus('Enrolling student token into persisted cohort...');
     try {
-      const resp = await fetch('/api/mentor/cohort', {
+      const resp = await apiFetch('/api/mentor/cohort', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ shareToken: studentToken.trim(), note: 'Verified live token enrolled by mentor.' }),
@@ -214,7 +215,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
   const handleSaveCohortNote = async (id: string, note: string) => {
     setCohort((prev) => prev.map((m) => (m.id === id ? { ...m, note } : m)));
     try {
-      const resp = await fetch(`/api/mentor/cohort/${encodeURIComponent(id)}/note`, {
+      const resp = await apiFetch(`/api/mentor/cohort/${encodeURIComponent(id)}/note`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ note }),
@@ -232,7 +233,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     e.preventDefault();
     if (!postTitle.trim() || !postBody.trim()) return;
     try {
-      const resp = await fetch('/api/community/posts', {
+      const resp = await apiFetch('/api/community/posts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -258,7 +259,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
   const handleLikePost = async (id: string) => {
     setPosts((prev) => prev.map((p) => (p.id === id ? { ...p, likes: p.likes + 1 } : p)));
     try {
-      const resp = await fetch(`/api/community/posts/${encodeURIComponent(id)}/like`, { method: 'POST' });
+      const resp = await apiFetch(`/api/community/posts/${encodeURIComponent(id)}/like`, { method: 'POST' });
       if (resp.ok) {
         const d = await resp.json();
         if (Array.isArray(d.posts)) setPosts(d.posts);
@@ -272,7 +273,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     e.preventDefault();
     if (!ticketSubject.trim() || !ticketMessage.trim()) return;
     try {
-      const resp = await fetch('/api/support/tickets', {
+      const resp = await apiFetch('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -297,7 +298,7 @@ export const CommunityMentorView: React.FC<CommunityMentorViewProps> = ({
     const nextStatus: SupportTicket['status'] =
       ticket.status === 'Open' ? 'In Review' : ticket.status === 'In Review' ? 'Resolved' : 'Open';
     try {
-      const resp = await fetch(`/api/support/tickets/${encodeURIComponent(ticket.id)}`, {
+      const resp = await apiFetch(`/api/support/tickets/${encodeURIComponent(ticket.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: nextStatus }),

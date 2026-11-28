@@ -1,6 +1,6 @@
-import { getInstrumentSpec, INSTRUMENTS } from './instruments';
-import { formatHm12h } from './timeFormat';
-import { LedgerEntryRecord, OrderRequest, TradingAccount } from './types';
+import { getInstrumentSpec, INSTRUMENTS } from './instruments.ts';
+import { formatHm } from './clockFormat.ts';
+import type { LedgerEntryRecord, OrderRequest, TradingAccount } from './types.ts';
 
 export type SymbolRestrictionMode = 'unrestricted' | 'micros_only' | 'minis_only' | 'custom';
 
@@ -377,7 +377,7 @@ export function evaluateAccountTemplateGate(
       return {
         decision: 'block',
         maxQtyAllowed: 0,
-        reason: `Outside trading window (${formatHm12h(template.tradingWindowStartEt)}–${formatHm12h(template.tradingWindowEndEt)} ET; now ${formatHm12h(win.currentEt)} ET)`,
+        reason: `Outside trading window (${formatHm(template.tradingWindowStartEt)}–${formatHm(template.tradingWindowEndEt)} ET; now ${formatHm(win.currentEt)} ET)`,
       };
     }
   }

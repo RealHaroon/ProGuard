@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiFetch } from '../services/apiClient';
 import {
   AlertTriangle,
   ArrowRight,
@@ -290,7 +291,7 @@ export const AICopilotModal: React.FC<AICopilotModalProps> = ({
       const spokenText = `${reply.answer} Next action: ${reply.recommendedAction}`;
       setSpeakingItemId(itemId);
       try {
-        const resp = await fetch('/api/ai/speak', {
+        const resp = await apiFetch('/api/ai/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: spokenText, voiceName: 'Kore' }),
@@ -331,7 +332,7 @@ export const AICopilotModal: React.FC<AICopilotModalProps> = ({
       setError(null);
       setLastFailedQuestion(null);
       try {
-        const resp = await fetch('/api/ai/copilot', {
+        const resp = await apiFetch('/api/ai/copilot', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ question: q, context: portfolioContext }),
@@ -409,7 +410,7 @@ export const AICopilotModal: React.FC<AICopilotModalProps> = ({
           try {
             const blob = new Blob(chunks, { type: recordedMime });
             const audioBase64 = await blobToBase64(blob);
-            const resp = await fetch('/api/ai/transcribe', {
+            const resp = await apiFetch('/api/ai/transcribe', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ audioBase64, mimeType: recordedMime }),

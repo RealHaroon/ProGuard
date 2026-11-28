@@ -1,4 +1,7 @@
 import { BrokerKind, CopierMode, OrderRequest } from '../engine/types';
+import { DEMO_MODE } from '../config/runtime';
+import { apiFetch } from './apiClient';
+import type { BrokerAdapter } from './contracts.ts';
 
 export interface BrokerConnectionConfig {
   environment: BrokerKind | 'RithmicPaper' | 'RithmicLive';
@@ -42,6 +45,7 @@ export interface BrokerOrderExecutionRequest {
 
 export interface BrokerExecutionDispatchResult {
   ok: boolean;
+  partial?: boolean;
   copierMode: CopierMode;
   totalLatencyUs: number;
   dispatches: Array<{
@@ -50,7 +54,10 @@ export interface BrokerExecutionDispatchResult {
     transport: string;
     preview: string;
     latencyUs: number;
+    executionSource: 'simulated' | 'broker_sandbox';
+    confirmation: 'simulated_fill' | 'broker_acknowledged';
   }>;
+  failures?: Array<{ accountId: string; error: string }>;
   bridgeDispatched?: boolean;
   error?: string;
 }
@@ -77,7 +84,13 @@ export interface BrokerMetadata {
   defaultEndpoint: string;
 }
 
-export interface BrokerConnector {
+export interface BrokerConnector extends BrokerAdapter<
+  BrokerConnectionConfig,
+  BrokerOrderExecutionRequest,
+  BrokerExecutionDispatchResult,
+  { copierMode?: CopierMode; localBridgeUrl?: string },
+  BrokerConformanceReport
+> {
   readonly broker: BrokerKind;
   readonly protocolName: string;
   connect(config: BrokerConnectionConfig): Promise<BrokerConnectionResult>;
@@ -177,7 +190,7 @@ function getLocalBridgeFlattenPath(broker: BrokerKind): string {
 }
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const resp = await fetch(url, {
+  const resp = await apiFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -209,7 +222,7 @@ abstract class BaseBrokerConnector implements BrokerConnector {
 
   async executeOrder(req: BrokerOrderExecutionRequest): Promise<BrokerExecutionDispatchResult> {
     const t0 = performance.now();
-    if (req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
+    if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
       const route = getLocalBridgeOrderPath(this.broker);
       void fetch(`${req.localBridgeUrl.replace(/\/$/, '')}${route}`, {
         method: 'POST',
@@ -234,6 +247,8 @@ abstract class BaseBrokerConnector implements BrokerConnector {
         binaryFrameHex?: string;
         protocolPreview?: string;
         latencyUs?: number;
+        executionSource?: 'simulated' | 'broker_sandbox';
+        confirmation?: 'simulated_fill' | 'broker_acknowledged';
         error?: string;
       }>('/api/brokers/order', {
         orderId: req.order.id,
@@ -256,6 +271,8 @@ abstract class BaseBrokerConnector implements BrokerConnector {
                 ? `R|API:${single.binaryFrameHex.slice(0, 16)}`
                 : single.protocolPreview || `${this.broker}:${req.order.side}:${req.order.symbol}`,
             latencyUs: single.latencyUs ?? 0,
+            executionSource: single.executionSource ?? 'simulated',
+            confirmation: single.confirmation ?? 'simulated_fill',
           },
         ],
         error: single.error,
@@ -273,7 +290,7 @@ abstract class BaseBrokerConnector implements BrokerConnector {
 
   async flattenAll(options?: { copierMode?: CopierMode; localBridgeUrl?: string }): Promise<BrokerFlattenResult> {
     const t0 = performance.now();
-    if (options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
+    if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
       const route = getLocalBridgeFlattenPath(this.broker);
       void fetch(`${options.localBridgeUrl.replace(/\/$/, '')}${route}`, { method: 'POST' }).catch(() => {});
     }
@@ -496,7 +513,7 @@ export const brokerExecutionRouter = {
     const legs = req.legs ?? [];
     let bridgeDispatched = false;
 
-    if (req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
+    if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
       const base = req.localBridgeUrl.replace(/\/$/, '');
       const uniquePaths = new Set<string>(['/order']);
       for (const leg of legs) {
@@ -539,7 +556,7 @@ export const brokerExecutionRouter = {
     brokers?: BrokerKind[];
   }): Promise<BrokerFlattenResult> {
     const t0 = performance.now();
-    if (options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
+    if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
       const base = options.localBridgeUrl.replace(/\/$/, '');
       const uniquePaths = new Set<string>(['/flatten']);
       for (const b of options.brokers ?? []) {
