@@ -15,11 +15,9 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { INITIAL_ACCOUNTS, INITIAL_PAYOUTS, REAL_FIRM_RULEBOOK } from '../engine/defaultData';
 import {
   AuditLogRecord,
-  BillingCycle,
   FirmRuleRecord,
   LedgerEntryRecord,
   PayoutRecord,
-  PlanTier,
   ShareLinkRecord,
   TradingAccount,
   UserProfileRecord,
@@ -66,7 +64,7 @@ export async function ensureUserProfile(
         uid,
         email: email.slice(0, 200),
         displayName: (displayName || 'ProGuard Trader').slice(0, 120),
-        planTier: 'funded_pro',
+        planTier: 'free',
         billingCycle: 'monthly',
         subscriptionStatus: 'active',
         createdAt: serverTimestamp(),
@@ -81,8 +79,7 @@ export async function ensureUserProfile(
 export async function updateUserProfileCloud(
   uid: string,
   patch: {
-    planTier?: PlanTier;
-    billingCycle?: BillingCycle;
+    displayName?: string;
     acceptedTermsVersion?: string;
   }
 ): Promise<void> {

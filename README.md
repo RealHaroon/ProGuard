@@ -18,11 +18,11 @@ Requirements: Node.js 22 or newer and a Firebase project configured for Authenti
 
 ```bash
 npm install
-cp .env.example .env.local
+cp .env.example .env
 npm run dev
 ```
 
-Configure these values in `.env.local`:
+Configure these values in `.env`:
 
 ```dotenv
 PROGUARD_DEMO_MODE=true
@@ -35,6 +35,8 @@ GEMINI_API_KEY=your_key_if_ai_features_are_needed
 
 Use `PROGUARD_OWNER_EMAIL` in addition to, or instead of, the UID when appropriate.
 On the first verified owner sign-in, Demo Mode seeds empty Firestore account, payout, and firm-rule collections. Existing collections are never overwritten.
+
+Server authentication uses Firebase Admin with Application Default Credentials. For local development, export `GOOGLE_APPLICATION_CREDENTIALS` with the path to an uncommitted service-account file. Phase 2 multi-user paper-order endpoints live under `/api/v2`; legacy APIs remain restricted to the configured owner. Approved paper orders create a durable execution outbox record and may be resumed with `POST /api/v2/paper-orders/:orderId/reconcile`.
 
 ## Verification
 
@@ -64,3 +66,4 @@ For a containerized hosted demo, follow the [hosting guide](./docs/HOSTING.md).
 ## Data and Execution Authority
 
 Read [Demo State Authority](./docs/architecture/DEMO_STATE_AUTHORITY.md) before changing account, order, position, billing, or audit behavior.
+The Phase 2 server boundary is documented in [Paper-Order Authority](./docs/architecture/PHASE_2_PAPER_ORDER_AUTHORITY.md).

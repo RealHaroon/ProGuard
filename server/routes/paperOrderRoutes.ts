@@ -1,0 +1,155 @@
+import type { Express, NextFunction, Request, Response } from 'express';
+import { isFuturesPaperSessionOpen } from '../domain/futuresSession.ts';
+import type { PaperOrder } from '../domain/orderLifecycle.ts';
+import { getAdminFirestore } from '../firebaseAdmin.ts';
+import { FirebaseOrderRepository } from '../repositories/firebaseOrderRepository.ts';
+import { FirebaseOrderOutboxRepository } from '../repositories/firebaseOrderOutboxRepository.ts';
+import { sameInstrumentFamily, validatePaperOrderApiInput } from '../requestPaperOrderValidation.ts';
+import { PaperOrderService } from '../services/paperOrderService.ts';
+import { PaperOrderReconciliationWorker } from '../services/paperOrderReconciliationWorker.ts';
+import { UserEventBus } from '../services/userEventBus.ts';
+
+interface PaperOrderRouteDependencies {
+  getQuote(symbol: string): { price: number; timestampMs: number; source: string } | null;
+}
+
+const eventBus = new UserEventBus();
+let resourcesPromise: Promise<{
+  repository: FirebaseOrderRepository;
+  service: PaperOrderService;
+  firestore: Awaited<ReturnType<typeof getAdminFirestore>>;
+  worker: PaperOrderReconciliationWorker;
+}> | null = null;
+
+function asyncRoute(
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    void handler(req, res, next).catch(next);
+  };
+}
+
+async function resources() {
+  resourcesPromise ??= (async () => {
+    const firestore = await getAdminFirestore();
+    const repository = new FirebaseOrderRepository(firestore);
+    const outbox = new FirebaseOrderOutboxRepository(firestore);
+    return {
+      firestore,
+      repository,
+      service: new PaperOrderService(repository),
+      worker: new PaperOrderReconciliationWorker(repository, outbox),
+    };
+  })();
+  return resourcesPromise;
+}
+
+function authenticatedUid(res: Response): string {
+  const uid = res.locals.auth?.uid;
+  if (typeof uid !== 'string' || !uid) throw new Error('Authenticated user context is missing.');
+  return uid;
+}
+
+function apiOrder(order: PaperOrder) {
+  const { idempotencyKey: _idempotencyKey, appliedEventIds: _appliedEventIds, ...safe } = order;
+  return safe;
+}
+
+export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderRouteDependencies): void {
+  app.get('/api/v2/events', (req, res) => {
+    const ownerUid = authenticatedUid(res);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    res.write(`data: ${JSON.stringify({ type: 'connected', ownerUid, timestamp: new Date().toISOString() })}\n\n`);
+    const unsubscribe = eventBus.subscribe(ownerUid, res);
+    const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 20_000);
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v2/paper-orders', asyncRoute(async (req, res) => {
+    const ownerUid = authenticatedUid(res);
+    const idempotencyKey = String(req.header('idempotency-key') || '').trim();
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
+      return res.status(400).json({ ok: false, error: 'A valid Idempotency-Key header is required.' });
+    }
+    const validated = validatePaperOrderApiInput(req.body);
+    if (!validated.ok) return res.status(400).json({ ok: false, error: validated.error });
+    const quote = dependencies.getQuote(validated.value.symbol);
+    if (!quote) return res.status(422).json({ ok: false, error: 'No authoritative quote is available for this symbol.' });
+
+    const { firestore, service, worker } = await resources();
+    const accountSnapshot = await firestore.doc(
+      `users/${ownerUid}/accounts/${validated.value.accountId}`
+    ).get();
+    const account = accountSnapshot.exists ? accountSnapshot.data() : null;
+    if (!account || account.ownerId !== ownerUid) {
+      return res.status(404).json({ ok: false, error: 'Trading account not found.' });
+    }
+    if (typeof account.symbol !== 'string' || !sameInstrumentFamily(account.symbol, validated.value.symbol)) {
+      return res.status(422).json({ ok: false, error: 'Order symbol does not match the trading account instrument.' });
+    }
+    const maxQuantity = Number.isSafeInteger(account.maxContracts)
+      ? Math.max(1, Math.min(100, Number(account.maxContracts)))
+      : 1;
+    const killSwitchLocked = ['closed', 'quarantined', 'emergency'].includes(String(account.status));
+    const nowMs = Date.now();
+    let order = await service.receive({
+      ownerUid,
+      idempotencyKey,
+      accountId: validated.value.accountId,
+      symbol: validated.value.symbol,
+      side: validated.value.side,
+      quantity: validated.value.quantity,
+      requestedPrice: validated.value.requestedPrice,
+      quotePrice: quote.price,
+      quoteTimestampMs: quote.timestampMs,
+      nowMs,
+      maxQuantity,
+      maxQuoteAgeMs: 5_000,
+      maxPriceDeviationBps: 20,
+      killSwitchLocked,
+      sessionOpen: isFuturesPaperSessionOpen(new Date(nowMs)),
+    });
+    if (order.state === 'RISK_APPROVED') {
+      try {
+        order = await worker.process(ownerUid, `execute:${order.id}`) || order;
+      } catch {
+        // The durable outbox remains pending for an authenticated retry.
+      }
+    }
+    const safeOrder = apiOrder(order);
+    eventBus.publish(ownerUid, { type: 'paper_order_updated', order: safeOrder, quoteSource: quote.source });
+    res.status(order.state === 'REJECTED' ? 422 : 202).json({ ok: order.state !== 'REJECTED', order: safeOrder });
+  }));
+
+  app.post('/api/v2/paper-orders/:orderId/reconcile', asyncRoute(async (req, res) => {
+    const ownerUid = authenticatedUid(res);
+    const orderId = String(req.params.orderId || '');
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(orderId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid order ID.' });
+    }
+    const { worker } = await resources();
+    const order = await worker.process(ownerUid, `execute:${orderId}`);
+    if (!order) return res.status(409).json({ ok: false, error: 'No executable outbox message is available.' });
+    const safeOrder = apiOrder(order);
+    eventBus.publish(ownerUid, { type: 'paper_order_updated', order: safeOrder });
+    res.json({ ok: true, order: safeOrder });
+  }));
+
+  app.get('/api/v2/paper-orders/:orderId', asyncRoute(async (req, res) => {
+    const ownerUid = authenticatedUid(res);
+    const orderId = String(req.params.orderId || '');
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(orderId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid order ID.' });
+    }
+    const { repository } = await resources();
+    const order = await repository.findById(ownerUid, orderId);
+    if (!order) return res.status(404).json({ ok: false, error: 'Paper order not found.' });
+    res.json({ ok: true, order: apiOrder(order) });
+  }));
+}

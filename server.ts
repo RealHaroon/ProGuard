@@ -54,6 +54,8 @@ import {
 } from './server/demoMode.ts';
 import { validateCopierDispatch, validateOrderInput } from './server/requestValidation.ts';
 import { registerTradingViewRoutes } from './server/routes/tradingViewRoutes.ts';
+import { deriveCheckoutEntitlement, isPaidPlanSelection } from './server/domain/billingEntitlements.ts';
+import { registerPaperOrderRoutes } from './server/routes/paperOrderRoutes.ts';
 
 dotenv.config();
 
@@ -251,6 +253,7 @@ const marketState = {
   esPrice: 5980.0,
   regime: 'normal' as Regime,
   streaming: true,
+  updatedAtMs: Date.now(),
 };
 
 const latencySamplesUs: number[] = [];
@@ -396,6 +399,7 @@ function stepMarketPrice() {
   }
   marketState.price = Math.max(19500, Math.round((marketState.price + delta) * 4) / 4);
   marketState.esPrice = Math.max(5400, Math.round((marketState.esPrice + delta * 0.25) * 4) / 4);
+  marketState.updatedAtMs = Date.now();
   const elapsedUs = Number(process.hrtime.bigint() - t0) / 1000;
   recordLatencyUs(Math.max(0.5, elapsedUs));
 
@@ -607,6 +611,18 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
   app.use('/api', apiRateLimit, requireDemoOwner);
+  registerPaperOrderRoutes(app, {
+    getQuote: (symbol) => {
+      const normalized = symbol.toUpperCase();
+      if (['NQ', 'MNQ', 'NAS100', 'US100'].includes(normalized)) {
+        return { price: marketState.price, timestampMs: marketState.updatedAtMs, source: 'server_simulated_nq' };
+      }
+      if (['ES', 'MES', 'SPX500'].includes(normalized)) {
+        return { price: marketState.esPrice, timestampMs: marketState.updatedAtMs, source: 'server_simulated_es' };
+      }
+      return null;
+    },
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -2234,17 +2250,21 @@ async function startServer() {
       });
     }
     if (planTier === 'free') {
-      return res.json({ ok: true, mode: 'free_tier', activated: true, planTier: 'free', billingCycle: 'monthly' });
+      return res.status(501).json({
+        ok: false,
+        activated: false,
+        error: 'Server-side subscription cancellation is not implemented. No entitlement was changed.',
+      });
+    }
+    if (!isPaidPlanSelection(planTier, billingCycle)) {
+      return res.status(400).json({ ok: false, activated: false, error: 'Invalid billing plan or cycle.' });
     }
     const stripeKey = process.env.STRIPE_SECRET_KEY;
     if (!stripeKey) {
-      return res.json({
-        ok: true,
-        mode: 'local_plan_preview',
-        activated: true,
-        planTier,
-        billingCycle,
-        message: 'Plan tier quota activated immediately. Add STRIPE_SECRET_KEY to enable live Stripe card checkout.',
+      return res.status(503).json({
+        ok: false,
+        activated: false,
+        error: 'Billing is not configured. No entitlement was changed.',
       });
     }
     const unitAmounts: Record<string, number> = {
@@ -2269,6 +2289,8 @@ async function startServer() {
         'line_items[0][price_data][unit_amount]': String(amount),
         'line_items[0][price_data][recurring][interval]': cycle === 'annual' ? 'year' : 'month',
         'line_items[0][quantity]': '1',
+        'metadata[plan_tier]': String(planTier),
+        'metadata[billing_cycle]': cycle,
       });
       if (email) params.set('customer_email', String(email));
       const resp = await fetch('https://api.stripe.com/v1/checkout/sessions', {
@@ -2299,15 +2321,36 @@ async function startServer() {
     }
     const stripeKey = process.env.STRIPE_SECRET_KEY;
     if (!stripeKey || !sessionId) {
-      return res.json({ ok: true, paid: true, planTier: tier || 'funded_pro', billingCycle: cycle === 'annual' ? 'annual' : 'monthly' });
+      return res.status(503).json({
+        ok: false,
+        paid: false,
+        error: 'Billing verification is not configured. No entitlement was changed.',
+      });
     }
     try {
       const resp = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(String(sessionId))}`, {
         headers: { Authorization: `Bearer ${stripeKey}` },
       });
-      const data = (await resp.json()) as { payment_status?: string; status?: string };
-      const paid = data.payment_status === 'paid' || data.status === 'complete';
-      res.json({ ok: true, paid, planTier: tier || 'funded_pro', billingCycle: cycle === 'annual' ? 'annual' : 'monthly' });
+      const data = (await resp.json()) as {
+        payment_status?: string;
+        status?: string;
+        metadata?: { plan_tier?: string; billing_cycle?: string };
+      };
+      if (!resp.ok) return res.status(400).json({ ok: false, paid: false, error: 'Stripe session verification failed.' });
+      const entitlement = deriveCheckoutEntitlement({
+        status: data.status,
+        paymentStatus: data.payment_status,
+        metadata: {
+          planTier: data.metadata?.plan_tier,
+          billingCycle: data.metadata?.billing_cycle,
+        },
+      });
+      res.json({
+        ok: true,
+        paid: entitlement.active,
+        planTier: entitlement.active ? entitlement.planTier : null,
+        billingCycle: entitlement.active ? entitlement.billingCycle : null,
+      });
     } catch (err) {
       res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Stripe verification failed' });
     }

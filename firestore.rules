@@ -199,6 +199,9 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isValidId(userId) && isVerifiedOwner(userId)
         && isValidUserProfile(incoming(), userId)
+        && incoming().planTier == 'free'
+        && incoming().billingCycle == 'monthly'
+        && incoming().subscriptionStatus == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId) && isVerifiedOwner(userId)
@@ -206,7 +209,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'planTier', 'billingCycle', 'subscriptionStatus', 'acceptedTermsVersion', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'acceptedTermsVersion', 'updatedAt']);
       allow delete: if false;
 
       match /accounts/{accountId} {

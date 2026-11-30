@@ -6,26 +6,52 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 
 ## Architecture Work
 
-- [ ] Verify Firebase ID tokens with Firebase Admin on every private request.
-- [ ] Derive `uid` from the verified token and enforce object-level ownership.
+- [x] Verify Firebase ID tokens with Firebase Admin on every private request.
+- [x] Derive `uid` from the verified token and enforce object-level ownership for `/api/v2` resources.
 - [ ] Partition every record, stream, job, cache, and broker session by user and account.
 - [ ] Replace `.proguard-server-state.json` and process memory with durable storage.
 - [ ] Move timers to durable scheduled jobs or task queues.
-- [ ] Create authenticated, user-scoped event delivery.
+- [x] Create authenticated, user-scoped event delivery for Phase 2 order events.
 - [ ] Store secrets in a managed secret service and broker credentials with managed encryption.
+
+### Milestone 1: Server Order Core
+
+- [x] Define the complete paper-order state machine and validated transitions.
+- [x] Add a user-scoped order repository contract with optimistic version checks.
+- [x] Add idempotent order receipt scoped by owner identity.
+- [x] Add server-side quantity, kill-switch, session, stale-quote, and price-collar checks.
+- [x] Cover duplicate, partial-fill, terminal-state, conflict, and cross-user repository paths.
+
+### Milestone 2: Authenticated Durable Paper Orders
+
+- [x] Replace manual JWT verification with lazy Firebase Admin verification and revocation checks.
+- [x] Preserve single-owner isolation for legacy APIs while enabling multi-user `/api/v2` routes.
+- [x] Persist paper orders, idempotency records, and lifecycle events atomically in Firestore.
+- [x] Load account ownership and limits from the authenticated user's Firestore partition.
+- [x] Use server quotes and expose an authenticated per-user order event stream.
+- [x] Add middleware, cross-user, restart-reconstruction, and optimistic-conflict tests.
+
+### Milestone 3: Transactional Paper Execution
+
+- [x] Create the execution outbox atomically with the `RISK_APPROVED` transition.
+- [x] Lease messages so concurrent workers cannot process the same attempt.
+- [x] Reconcile approved orders through sent, acknowledged, and filled states idempotently.
+- [x] Retain failed work with bounded exponential backoff and a dead-letter state.
+- [x] Expose an authenticated, user-scoped reconciliation endpoint.
+- [x] Test durable claims, duplicate processing, lease exclusion, and failure retention.
 
 ## Trading Domain
 
-- [ ] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
-- [ ] Persist idempotency keys and enforce uniqueness.
-- [ ] Add server-side risk evaluation, kill switch, quantity limits, price collars, session checks, and stale-quote rejection.
+- [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
+- [x] Persist idempotency keys and enforce uniqueness.
+- [x] Add server-side risk evaluation, kill switch, quantity limits, price collars, session checks, and stale-quote rejection.
 - [ ] Reconcile orders and positions after retries, disconnects, and restarts.
-- [ ] Use an outbox or queue so database state and execution requests cannot diverge silently.
+- [x] Use an outbox or queue so database state and execution requests cannot diverge silently.
 - [ ] Generate audit and ledger events on the server.
 
 ## Accounts and Billing
 
-- [ ] Prevent clients from writing plan or subscription fields.
+- [x] Prevent clients from writing plan or subscription fields.
 - [ ] Create Stripe customers and checkout sessions for authenticated users.
 - [ ] Verify Stripe webhook signatures from the raw body.
 - [ ] Process subscription events idempotently and derive entitlements server-side.
@@ -33,7 +59,7 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 
 ## Quality and Operations
 
-- [ ] Add API authorization and cross-user isolation tests.
+- [x] Add API authorization and cross-user isolation tests for the Phase 2 boundary.
 - [ ] Add integration, browser, replay, restart, duplicate-order, and failure-path tests.
 - [ ] Establish staging and production projects with separate data and secrets.
 - [ ] Add structured logs, request IDs, metrics, alerting, backups, and restore drills.

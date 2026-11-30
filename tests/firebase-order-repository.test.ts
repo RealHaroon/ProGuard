@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { PaperOrder, PaperOrderEvent } from '../server/domain/orderLifecycle.ts';
+import {
+  FirebaseOrderRepository,
+  idempotencyDocumentId,
+  type AdminFirestoreLike,
+} from '../server/repositories/firebaseOrderRepository.ts';
+import { FirebaseOrderOutboxRepository } from '../server/repositories/firebaseOrderOutboxRepository.ts';
+
+class FakeFirestore implements AdminFirestoreLike {
+  readonly documents = new Map<string, Record<string, unknown>>();
+
+  doc(path: string) {
+    return { path, get: async () => this.snapshot(path) };
+  }
+
+  async runTransaction<T>(handler: (transaction: any) => Promise<T>): Promise<T> {
+    const pending = new Map<string, Record<string, unknown>>();
+    const transaction = {
+      get: async (reference: { path: string }) => this.snapshot(reference.path),
+      create: (reference: { path: string }, data: Record<string, unknown>) => {
+        if (this.documents.has(reference.path) || pending.has(reference.path)) {
+          throw new Error('Document already exists.');
+        }
+        pending.set(reference.path, structuredClone(data));
+      },
+      set: (reference: { path: string }, data: Record<string, unknown>) => {
+        pending.set(reference.path, structuredClone(data));
+      },
+    };
+    const result = await handler(transaction);
+    for (const [path, data] of pending) this.documents.set(path, data);
+    return result;
+  }
+
+  private snapshot(path: string) {
+    const value = this.documents.get(path);
+    return {
+      exists: Boolean(value),
+      data: () => value ? structuredClone(value) : undefined,
+    };
+  }
+}
+
+const order = (): PaperOrder => ({
+  id: 'order-1',
+  ownerUid: 'owner-1',
+  idempotencyKey: 'idem-order-1',
+  accountId: 'account-1',
+  symbol: 'MNQ',
+  side: 'buy',
+  quantity: 2,
+  filledQuantity: 0,
+  state: 'RECEIVED',
+  version: 0,
+  createdAt: '2026-11-30T12:00:00.000Z',
+  updatedAt: '2026-11-30T12:00:00.000Z',
+  appliedEventIds: [],
+});
+
+test('durable repository recovers orders and idempotency records after reconstruction', async () => {
+  const firestore = new FakeFirestore();
+  await new FirebaseOrderRepository(firestore).create(order());
+  const reconstructed = new FirebaseOrderRepository(firestore);
+  assert.equal((await reconstructed.findById('owner-1', 'order-1'))?.id, 'order-1');
+  assert.equal((await reconstructed.findByIdempotencyKey('owner-1', 'idem-order-1'))?.id, 'order-1');
+  assert.equal(await reconstructed.findById('other-owner', 'order-1'), null);
+});
+
+test('durable repository atomically persists transitions and rejects stale versions', async () => {
+  const firestore = new FakeFirestore();
+  const repository = new FirebaseOrderRepository(firestore);
+  const created = await repository.create(order());
+  const event: PaperOrderEvent = {
+    id: 'event-approved',
+    orderId: created.id,
+    ownerUid: created.ownerUid,
+    type: 'RISK_APPROVED',
+    occurredAt: '2026-11-30T12:00:01.000Z',
+  };
+  const approved = await repository.appendEvent(event, 0);
+  assert.equal(approved.state, 'RISK_APPROVED');
+  const messageId = `execute:${approved.id}`;
+  const outboxPath = `users/owner-1/paperOrderOutbox/${idempotencyDocumentId(messageId)}`;
+  assert.equal(firestore.documents.get(outboxPath)?.status, 'PENDING');
+  const outbox = new FirebaseOrderOutboxRepository(firestore);
+  const claimed = await outbox.claim('owner-1', messageId, new Date(event.occurredAt), 30_000);
+  assert.equal(claimed?.status, 'PROCESSING');
+  assert.equal(await outbox.claim('owner-1', messageId, new Date(event.occurredAt), 30_000), null);
+  if (!claimed) assert.fail('Expected the durable outbox message to be claimable.');
+  await outbox.complete(claimed, new Date(event.occurredAt));
+  assert.equal(firestore.documents.get(outboxPath)?.status, 'COMPLETED');
+  assert.equal((await new FirebaseOrderRepository(firestore).findById('owner-1', 'order-1'))?.version, 1);
+  assert.deepEqual(await repository.appendEvent(event, 0), approved);
+  await assert.rejects(
+    () => repository.appendEvent({ ...event, id: 'event-stale', type: 'SENT' }, 0),
+    /version conflict/
+  );
+});
+
+test('durable outbox fails closed on a stored ownership mismatch', async () => {
+  const firestore = new FakeFirestore();
+  const messageId = 'execute:order-1';
+  const path = `users/owner-1/paperOrderOutbox/${idempotencyDocumentId(messageId)}`;
+  firestore.documents.set(path, {
+    id: messageId,
+    ownerUid: 'other-owner',
+    orderId: 'order-1',
+    type: 'EXECUTE_PAPER_ORDER',
+    status: 'PENDING',
+    attempts: 0,
+    availableAt: '2026-11-30T12:00:00.000Z',
+    leaseUntil: null,
+    lastError: null,
+    createdAt: '2026-11-30T12:00:00.000Z',
+    updatedAt: '2026-11-30T12:00:00.000Z',
+  });
+  const outbox = new FirebaseOrderOutboxRepository(firestore);
+  await assert.rejects(
+    () => outbox.claim('owner-1', messageId, new Date('2026-11-30T12:00:00.000Z'), 30_000),
+    /ownership mismatch/
+  );
+});

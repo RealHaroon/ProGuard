@@ -124,6 +124,40 @@ test('5. shadow profile fields are denied', async () => {
   }));
 });
 
+test('client profile creation is restricted to the free entitlement', async () => {
+  const uid = 'billing_owner_a';
+  await assertFails(setDoc(doc(auth(uid), `users/${uid}`), {
+    uid,
+    email: 'billing-a@example.test',
+    displayName: 'Billing Owner A',
+    planTier: 'funded_pro',
+    billingCycle: 'monthly',
+    subscriptionStatus: 'active',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+});
+
+test('client cannot elevate plan fields after valid profile creation', async () => {
+  const uid = 'billing_owner_b';
+  const ref = doc(auth(uid), `users/${uid}`);
+  await assertSucceeds(setDoc(ref, {
+    uid,
+    email: 'billing-b@example.test',
+    displayName: 'Billing Owner B',
+    planTier: 'free',
+    billingCycle: 'monthly',
+    subscriptionStatus: 'active',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(ref, {
+    planTier: 'desk',
+    subscriptionStatus: 'active',
+    updatedAt: serverTimestamp(),
+  }));
+});
+
 test('6. poisoned document IDs are denied', async () => {
   await assertFails(setDoc(doc(auth(OWNER), `users/${OWNER}/accounts/bad$id..`), account()));
 });

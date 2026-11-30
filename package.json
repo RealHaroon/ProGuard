@@ -11,7 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "test:core": "node --experimental-transform-types --test tests/risk-engine.test.ts tests/ledger.test.ts tests/csv-parser.test.ts tests/copier.test.ts tests/demo-mode.test.ts tests/request-validation.test.ts tests/clock-format.test.ts tests/risk-templates.test.ts",
+    "test:core": "node --experimental-transform-types --test tests/risk-engine.test.ts tests/ledger.test.ts tests/csv-parser.test.ts tests/copier.test.ts tests/demo-mode.test.ts tests/request-validation.test.ts tests/clock-format.test.ts tests/risk-templates.test.ts tests/paper-order-service.test.ts tests/paper-order-outbox.test.ts tests/billing-entitlements.test.ts tests/paper-order-api.test.ts tests/firebase-order-repository.test.ts tests/api-auth.test.ts",
     "test:rules:node": "tsx --test firestore.rules.test.ts",
     "test:rules": "firebase emulators:exec --project proguard-rules-test --only firestore \"npm run test:rules:node\"",
     "reset:demo": "tsx server/resetDemoState.ts"
@@ -25,6 +25,7 @@
     "eslint": "^10.15.0",
     "express": "^4.21.2",
     "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",

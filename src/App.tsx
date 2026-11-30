@@ -407,7 +407,7 @@ function ProGuardApp() {
     uid: 'local-session',
     email: '',
     displayName: 'ProGuard Trader',
-    planTier: 'funded_pro',
+    planTier: 'free',
     billingCycle: 'monthly',
     subscriptionStatus: 'active',
   });
@@ -3431,9 +3431,11 @@ function ProGuardApp() {
                 headHash={headHash}
                 onSignIn={() => void signInWithGoogle()}
                 onSignOut={() => void signOutUser()}
-                onUpdatePlan={(planTier: PlanTier, billingCycle: BillingCycle) => {
-                  setProfile((prev) => ({ ...prev, planTier, billingCycle }));
-                  if (user && user.emailVerified) void updateUserProfileCloud(user.uid, { planTier, billingCycle });
+                onUpdatePlan={() => {
+                  setBanner({
+                    text: 'Plan access changes only after a verified server-side billing event.',
+                    tone: 'warn',
+                  });
                 }}
                 onAcceptLegal={(version) => {
                   setProfile((prev) => ({ ...prev, acceptedTermsVersion: version }));
