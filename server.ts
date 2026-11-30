@@ -54,8 +54,8 @@ import {
 } from './server/demoMode.ts';
 import { validateCopierDispatch, validateOrderInput } from './server/requestValidation.ts';
 import { registerTradingViewRoutes } from './server/routes/tradingViewRoutes.ts';
-import { deriveCheckoutEntitlement, isPaidPlanSelection } from './server/domain/billingEntitlements.ts';
 import { registerPaperOrderRoutes } from './server/routes/paperOrderRoutes.ts';
+import { registerBillingRoutes, registerStripeWebhookRoute } from './server/routes/billingRoutes.ts';
 
 dotenv.config();
 
@@ -609,9 +609,12 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 async function startServer() {
   const app = express();
+  registerStripeWebhookRoute(app, DEMO_MODE);
   app.use(express.json({ limit: '1mb' }));
   app.use('/api', apiRateLimit, requireDemoOwner);
+  registerBillingRoutes(app, DEMO_MODE);
   registerPaperOrderRoutes(app, {
+    enforceEntitlements: !DEMO_MODE,
     getQuote: (symbol) => {
       const normalized = symbol.toUpperCase();
       if (['NQ', 'MNQ', 'NAS100', 'US100'].includes(normalized)) {
@@ -2233,127 +2236,6 @@ async function startServer() {
 
     const anySent = Object.values(results).some(Boolean);
     res.json({ ok: true, delivered: anySent, channels: results });
-  });
-
-  // Billing Checkout & Session Fulfillment (#33)
-  app.post('/api/billing/checkout', async (req, res) => {
-    const { planTier, billingCycle, email } = req.body || {};
-    if (DEMO_MODE) {
-      return res.json({
-        ok: true,
-        mode: 'demo_preview',
-        activated: false,
-        preview: true,
-        planTier,
-        billingCycle,
-        message: 'Demo preview only. No subscription or account quota was changed.',
-      });
-    }
-    if (planTier === 'free') {
-      return res.status(501).json({
-        ok: false,
-        activated: false,
-        error: 'Server-side subscription cancellation is not implemented. No entitlement was changed.',
-      });
-    }
-    if (!isPaidPlanSelection(planTier, billingCycle)) {
-      return res.status(400).json({ ok: false, activated: false, error: 'Invalid billing plan or cycle.' });
-    }
-    const stripeKey = process.env.STRIPE_SECRET_KEY;
-    if (!stripeKey) {
-      return res.status(503).json({
-        ok: false,
-        activated: false,
-        error: 'Billing is not configured. No entitlement was changed.',
-      });
-    }
-    const unitAmounts: Record<string, number> = {
-      starter_monthly: 2900,
-      starter_annual: 28800,
-      funded_pro_monthly: 7900,
-      funded_pro_annual: 76800,
-      desk_monthly: 14900,
-      desk_annual: 142800,
-    };
-    const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
-    const key = `${planTier}_${cycle}`;
-    const amount = unitAmounts[key] || 7900;
-    try {
-      const appUrl = process.env.APP_URL || 'http://localhost:3000';
-      const params = new URLSearchParams({
-        mode: 'subscription',
-        success_url: `${appUrl}?billing=success&tier=${encodeURIComponent(String(planTier))}&cycle=${cycle}&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${appUrl}?billing=cancel`,
-        'line_items[0][price_data][currency]': 'usd',
-        'line_items[0][price_data][product_data][name]': `ProGuard ${String(planTier).replace('_', ' ')}`,
-        'line_items[0][price_data][unit_amount]': String(amount),
-        'line_items[0][price_data][recurring][interval]': cycle === 'annual' ? 'year' : 'month',
-        'line_items[0][quantity]': '1',
-        'metadata[plan_tier]': String(planTier),
-        'metadata[billing_cycle]': cycle,
-      });
-      if (email) params.set('customer_email', String(email));
-      const resp = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${stripeKey}`, 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params.toString(),
-      });
-      const session = (await resp.json()) as { url?: string; error?: { message?: string } };
-      if (!resp.ok || !session.url) {
-        return res.status(400).json({ ok: false, error: session.error?.message || 'Stripe checkout creation failed' });
-      }
-      res.json({ ok: true, mode: 'stripe', checkoutUrl: session.url });
-    } catch (err) {
-      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Stripe request failed' });
-    }
-  });
-
-  app.post('/api/billing/verify-session', async (req, res) => {
-    const { sessionId, tier, cycle } = req.body || {};
-    if (DEMO_MODE) {
-      return res.json({
-        ok: true,
-        paid: false,
-        preview: true,
-        planTier: tier || 'funded_pro',
-        billingCycle: cycle === 'annual' ? 'annual' : 'monthly',
-      });
-    }
-    const stripeKey = process.env.STRIPE_SECRET_KEY;
-    if (!stripeKey || !sessionId) {
-      return res.status(503).json({
-        ok: false,
-        paid: false,
-        error: 'Billing verification is not configured. No entitlement was changed.',
-      });
-    }
-    try {
-      const resp = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(String(sessionId))}`, {
-        headers: { Authorization: `Bearer ${stripeKey}` },
-      });
-      const data = (await resp.json()) as {
-        payment_status?: string;
-        status?: string;
-        metadata?: { plan_tier?: string; billing_cycle?: string };
-      };
-      if (!resp.ok) return res.status(400).json({ ok: false, paid: false, error: 'Stripe session verification failed.' });
-      const entitlement = deriveCheckoutEntitlement({
-        status: data.status,
-        paymentStatus: data.payment_status,
-        metadata: {
-          planTier: data.metadata?.plan_tier,
-          billingCycle: data.metadata?.billing_cycle,
-        },
-      });
-      res.json({
-        ok: true,
-        paid: entitlement.active,
-        planTier: entitlement.active ? entitlement.planTier : null,
-        billingCycle: entitlement.active ? entitlement.billingCycle : null,
-      });
-    } catch (err) {
-      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Stripe verification failed' });
-    }
   });
 
   // 5-Step Multi-Broker Adapter Conformance Suite (supports ALL 8 adapters)

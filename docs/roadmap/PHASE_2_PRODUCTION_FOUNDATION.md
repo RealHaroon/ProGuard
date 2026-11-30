@@ -49,6 +49,16 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Expose authenticated, owner-scoped paper-position reads.
 - [x] Test partial fills, reversals, duplicate processing, persistence, and cross-user access.
 
+### Milestone 5: Billing and Entitlement Authority
+
+- [x] Create Stripe customers and Checkout sessions from verified Firebase identities.
+- [x] Use configured Stripe Price IDs instead of browser-provided prices or plans.
+- [x] Verify webhook signatures against the exact raw request body with replay tolerance.
+- [x] Project subscription events into durable, server-only entitlements idempotently.
+- [x] Hydrate current Stripe subscription state for out-of-order events and suspend delinquent access.
+- [x] Enforce account and paper-trading limits at the production API boundary.
+- [x] Test signatures, tampering, event replay, out-of-order delivery, checkout metadata, and limits.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
@@ -61,10 +71,10 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 ## Accounts and Billing
 
 - [x] Prevent clients from writing plan or subscription fields.
-- [ ] Create Stripe customers and checkout sessions for authenticated users.
-- [ ] Verify Stripe webhook signatures from the raw body.
-- [ ] Process subscription events idempotently and derive entitlements server-side.
-- [ ] Enforce account and feature limits in the API, not only in the UI.
+- [x] Create Stripe customers and checkout sessions for authenticated users.
+- [x] Verify Stripe webhook signatures from the raw body.
+- [x] Process subscription events idempotently and derive entitlements server-side.
+- [x] Enforce account and feature limits in the API, not only in the UI.
 
 ## Quality and Operations
 

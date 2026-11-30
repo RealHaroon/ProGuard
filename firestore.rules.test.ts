@@ -214,3 +214,16 @@ test('server paper positions and fills are inaccessible to clients', async () =>
   await assertFails(getDoc(fill));
   await assertFails(setDoc(fill, { ownerUid: OWNER, orderId: 'forged' }));
 });
+
+test('server billing entitlements and webhook receipts are inaccessible to clients', async () => {
+  const db = auth(OWNER);
+  const entitlement = doc(db, `users/${OWNER}/billing/entitlement`);
+  const checkout = doc(db, `users/${OWNER}/billingCheckout/current`);
+  const receipt = doc(db, 'stripeWebhookEvents/forged-event');
+  await assertFails(getDoc(entitlement));
+  await assertFails(setDoc(entitlement, { ownerUid: OWNER, planTier: 'desk' }));
+  await assertFails(getDoc(checkout));
+  await assertFails(setDoc(checkout, { ownerUid: OWNER, status: 'completed' }));
+  await assertFails(getDoc(receipt));
+  await assertFails(setDoc(receipt, { eventId: 'evt_forged' }));
+});

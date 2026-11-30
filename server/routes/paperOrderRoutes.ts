@@ -1,7 +1,9 @@
 import type { Express, NextFunction, Request, Response } from 'express';
 import { isFuturesPaperSessionOpen } from '../domain/futuresSession.ts';
 import type { PaperOrder } from '../domain/orderLifecycle.ts';
+import { enforceAccountLimit, freeEntitlement } from '../domain/billingEntitlements.ts';
 import { getAdminFirestore } from '../firebaseAdmin.ts';
+import { FirebaseBillingRepository } from '../repositories/firebaseBillingRepository.ts';
 import { FirebaseOrderRepository } from '../repositories/firebaseOrderRepository.ts';
 import { FirebaseOrderOutboxRepository } from '../repositories/firebaseOrderOutboxRepository.ts';
 import { sameInstrumentFamily, validatePaperOrderApiInput } from '../requestPaperOrderValidation.ts';
@@ -11,6 +13,7 @@ import { UserEventBus } from '../services/userEventBus.ts';
 
 interface PaperOrderRouteDependencies {
   getQuote(symbol: string): { price: number; timestampMs: number; source: string } | null;
+  enforceEntitlements?: boolean;
 }
 
 const eventBus = new UserEventBus();
@@ -19,6 +22,7 @@ let resourcesPromise: Promise<{
   service: PaperOrderService;
   firestore: Awaited<ReturnType<typeof getAdminFirestore>>;
   worker: PaperOrderReconciliationWorker;
+  billing: FirebaseBillingRepository;
 }> | null = null;
 
 function asyncRoute(
@@ -39,6 +43,7 @@ async function resources() {
       repository,
       service: new PaperOrderService(repository),
       worker: new PaperOrderReconciliationWorker(repository, outbox),
+      billing: new FirebaseBillingRepository(firestore),
     };
   })();
   return resourcesPromise;
@@ -82,7 +87,12 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
     const quote = dependencies.getQuote(validated.value.symbol);
     if (!quote) return res.status(422).json({ ok: false, error: 'No authoritative quote is available for this symbol.' });
 
-    const { firestore, service, worker } = await resources();
+    const { firestore, service, worker, billing } = await resources();
+    if (dependencies.enforceEntitlements) {
+      const entitlement = await billing.findEntitlement(ownerUid) || freeEntitlement(ownerUid);
+      const limitError = enforceAccountLimit(entitlement, await billing.countAccounts(ownerUid));
+      if (limitError) return res.status(403).json({ ok: false, error: limitError });
+    }
     const accountSnapshot = await firestore.doc(
       `users/${ownerUid}/accounts/${validated.value.accountId}`
     ).get();

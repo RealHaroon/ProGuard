@@ -948,19 +948,25 @@ function ProGuardApp() {
 
     const params = new URLSearchParams(window.location.search);
     if (params.get('billing') === 'success') {
-      const sessionId = params.get('session_id') || '';
-      const tier = (params.get('tier') || 'funded_pro') as PlanTier;
-      const cycle = (params.get('cycle') === 'annual' ? 'annual' : 'monthly') as BillingCycle;
-      apiFetch('/api/billing/verify-session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, tier, cycle }),
-      })
+      apiFetch('/api/v2/billing/entitlement')
         .then((r) => r.json())
         .then((d) => {
-          if (d?.ok && d?.paid) {
-            setProfile((prev) => ({ ...prev, planTier: d.planTier, billingCycle: d.billingCycle }));
-            setBanner({ text: `Subscription confirmed: ${String(d.planTier).replace('_', ' ')} (${d.billingCycle}) active.`, tone: 'ok' });
+          const entitlement = d?.entitlement;
+          if (d?.ok && entitlement?.planTier) {
+            setProfile((prev) => ({
+              ...prev,
+              planTier: entitlement.planTier,
+              billingCycle: entitlement.billingCycle,
+              subscriptionStatus: ['active', 'trialing', 'past_due'].includes(entitlement.subscriptionStatus)
+                ? entitlement.subscriptionStatus
+                : 'active',
+            }));
+            setBanner({
+              text: entitlement.planTier === 'free'
+                ? 'Checkout returned successfully. Subscription activation is still being confirmed.'
+                : `Subscription confirmed: ${String(entitlement.planTier).replace('_', ' ')} (${entitlement.billingCycle}) active.`,
+              tone: entitlement.planTier === 'free' ? 'warn' : 'ok',
+            });
           }
           window.history.replaceState({}, '', window.location.pathname);
         })
@@ -3431,12 +3437,6 @@ function ProGuardApp() {
                 headHash={headHash}
                 onSignIn={() => void signInWithGoogle()}
                 onSignOut={() => void signOutUser()}
-                onUpdatePlan={() => {
-                  setBanner({
-                    text: 'Plan access changes only after a verified server-side billing event.',
-                    tone: 'warn',
-                  });
-                }}
                 onAcceptLegal={(version) => {
                   setProfile((prev) => ({ ...prev, acceptedTermsVersion: version }));
                   if (user && user.emailVerified) void updateUserProfileCloud(user.uid, { acceptedTermsVersion: version });

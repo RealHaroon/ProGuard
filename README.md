@@ -38,6 +38,8 @@ On the first verified owner sign-in, Demo Mode seeds empty Firestore account, pa
 
 Server authentication uses Firebase Admin with Application Default Credentials. For local development, export `GOOGLE_APPLICATION_CREDENTIALS` with the path to an uncommitted service-account file. Phase 2 multi-user paper-order endpoints live under `/api/v2`; legacy APIs remain restricted to the configured owner. Approved paper orders create a durable execution outbox record and may be resumed with `POST /api/v2/paper-orders/:orderId/reconcile`. Materialized positions are available from `GET /api/v2/paper-positions/:accountId/:symbol`.
 
+Production billing uses authenticated `/api/v2/billing/*` endpoints and the raw-body Stripe webhook at `/api/billing/webhook`. Configure the Stripe secret, webhook secret, and all six Price IDs from `.env.example`; only verified webhook events can change entitlements. See [Billing Authority](./docs/architecture/PHASE_2_BILLING_AUTHORITY.md).
+
 ## Verification
 
 ```bash

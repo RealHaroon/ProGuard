@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { CreditCard, Download, LogIn, LogOut, Mail, Scale, ShieldCheck, Smartphone, UserCheck } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { resetPassword, registerWithEmail, signInWithEmail } from '../firebase';
 import { AuditLogRecord, BillingCycle, PlanTier, UserProfileRecord } from '../engine/types';
 import { formatTimeWithTz, useTimePrefs } from '../engine/timeFormat';
 import { apiFetch } from '../services/apiClient';
+import { DEMO_MODE } from '../config/runtime';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountBillingLegalViewProps {
@@ -14,7 +15,6 @@ interface AccountBillingLegalViewProps {
   headHash: string;
   onSignIn: () => void;
   onSignOut: () => void;
-  onUpdatePlan: (planTier: PlanTier, billingCycle: BillingCycle) => void;
   onAcceptLegal: (version: string) => void;
 }
 
@@ -77,7 +77,6 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
   headHash,
   onSignIn,
   onSignOut,
-  onUpdatePlan,
   onAcceptLegal,
 }) => {
   const timePrefs = useTimePrefs();
@@ -89,6 +88,8 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
   const [nameInput, setNameInput] = useState('');
   const [authMsg, setAuthMsg] = useState('');
   const [billingMsg, setBillingMsg] = useState('');
+  const [billingBusy, setBillingBusy] = useState(false);
+  const checkoutKeys = useRef(new Map<string, string>());
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,12 +121,20 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
   };
 
   const handleSelectPlan = async (planTier: PlanTier) => {
+    if (billingBusy) return;
+    setBillingBusy(true);
     setBillingMsg('');
+    const selection = `${planTier}:${cycle}`;
+    const requestKey = checkoutKeys.current.get(selection) || `checkout:${crypto.randomUUID()}`;
+    checkoutKeys.current.set(selection, requestKey);
     try {
-      const resp = await apiFetch('/api/billing/checkout', {
+      const resp = await apiFetch('/api/v2/billing/checkout', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ planTier, billingCycle: cycle, email: user?.email || emailInput }),
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': requestKey,
+        },
+        body: JSON.stringify({ planTier, billingCycle: cycle }),
       });
       const data = (await resp.json()) as {
         ok?: boolean;
@@ -139,13 +148,17 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
         return;
       }
       if (data.preview) {
+        checkoutKeys.current.delete(selection);
         setBillingMsg(data.message || 'Plan preview only. Your current demo plan remains unchanged.');
         return;
       }
-      onUpdatePlan(planTier, cycle);
-      setBillingMsg(data.message || `Activated ${planTier.replace('_', ' ')} (${cycle}).`);
+      setBillingMsg(data.message || 'Checkout could not be started. Your entitlement was not changed.');
     } catch {
-      setBillingMsg('Plan preview is temporarily unavailable. Your current demo plan was not changed.');
+      setBillingMsg(DEMO_MODE
+        ? 'Plan preview is temporarily unavailable. Your current demo plan was not changed.'
+        : 'Billing Checkout is temporarily unavailable. Your entitlement was not changed.');
+    } finally {
+      setBillingBusy(false);
     }
   };
 
@@ -353,6 +366,7 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
                 </div>
                 <button
                   type="button"
+                  disabled={active || billingBusy || (!DEMO_MODE && plan.id === 'free')}
                   onClick={() => void handleSelectPlan(plan.id)}
                   className={`w-full rounded-lg py-2 text-xs font-semibold transition-colors ${
                     active
@@ -360,7 +374,11 @@ export const AccountBillingLegalView: React.FC<AccountBillingLegalViewProps> = (
                       : 'pg-btn-primary hover:opacity-90'
                   }`}
                 >
-                  {active ? 'Current Demo Plan' : `Preview ${plan.name}`}
+                  {active
+                    ? `Current ${DEMO_MODE ? 'Demo ' : ''}Plan`
+                    : !DEMO_MODE && plan.id === 'free'
+                      ? 'Free after cancellation'
+                      : `${DEMO_MODE ? 'Preview' : 'Choose'} ${plan.name}`}
                 </button>
               </div>
             );
