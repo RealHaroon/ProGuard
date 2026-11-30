@@ -37,6 +37,7 @@ export class PaperOrderService {
         symbol: input.symbol,
         side: input.side,
         quantity: input.quantity,
+        requestedPrice: input.requestedPrice,
         filledQuantity: 0,
         state: 'RECEIVED',
         version: 0,
@@ -64,7 +65,9 @@ export class PaperOrderService {
       return await this.transition(
         order,
         decision.approved ? 'RISK_APPROVED' : 'REJECTED',
-        decision.approved ? undefined : decision.reason
+        decision.approved ? undefined : decision.reason,
+        undefined,
+        decision.approved ? input.quotePrice : undefined
       );
     } catch (error) {
       if (!(error instanceof OrderVersionConflictError)) throw error;
@@ -78,7 +81,8 @@ export class PaperOrderService {
     order: PaperOrder,
     type: PaperOrderState,
     reason?: string,
-    filledQuantity?: number
+    filledQuantity?: number,
+    price?: number
   ): Promise<PaperOrder> {
     const event: PaperOrderEvent = {
       id: this.createId(),
@@ -86,9 +90,13 @@ export class PaperOrderService {
       ownerUid: order.ownerUid,
       type,
       occurredAt: this.now().toISOString(),
-      reason,
-      filledQuantity,
     };
+    if (reason !== undefined) event.reason = reason;
+    if (filledQuantity !== undefined) event.filledQuantity = filledQuantity;
+    const eventPrice = price ?? (
+      type === 'PARTIALLY_FILLED' || type === 'FILLED' ? order.approvedPrice : undefined
+    );
+    if (eventPrice !== undefined) event.price = eventPrice;
     return this.repository.appendEvent(event, order.version);
   }
 }

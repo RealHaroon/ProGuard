@@ -152,4 +152,17 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
     if (!order) return res.status(404).json({ ok: false, error: 'Paper order not found.' });
     res.json({ ok: true, order: apiOrder(order) });
   }));
+
+  app.get('/api/v2/paper-positions/:accountId/:symbol', asyncRoute(async (req, res) => {
+    const ownerUid = authenticatedUid(res);
+    const accountId = String(req.params.accountId || '');
+    const symbol = String(req.params.symbol || '').trim().toUpperCase();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(accountId) || !/^[A-Z0-9._-]{1,16}$/.test(symbol)) {
+      return res.status(400).json({ ok: false, error: 'Invalid position identity.' });
+    }
+    const { repository } = await resources();
+    const position = await repository.findPosition(ownerUid, accountId, symbol);
+    if (!position) return res.status(404).json({ ok: false, error: 'Paper position not found.' });
+    res.json({ ok: true, position });
+  }));
 }

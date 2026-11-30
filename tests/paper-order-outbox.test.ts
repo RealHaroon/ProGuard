@@ -70,6 +70,8 @@ test('failed reconciliation is retained with retry backoff', async () => {
     symbol: 'MNQ',
     side: 'buy',
     quantity: 1,
+    requestedPrice: 21_000,
+    approvedPrice: 21_000,
     filledQuantity: 0,
     state: 'RISK_APPROVED',
     version: 1,

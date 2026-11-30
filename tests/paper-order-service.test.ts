@@ -63,6 +63,7 @@ test('an idempotent retry resumes a persisted RECEIVED order after restart', asy
     symbol: 'MNQ',
     side: 'buy',
     quantity: 2,
+    requestedPrice: 21_000,
     filledQuantity: 0,
     state: 'RECEIVED',
     version: 0,

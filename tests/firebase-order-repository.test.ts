@@ -4,6 +4,7 @@ import type { PaperOrder, PaperOrderEvent } from '../server/domain/orderLifecycl
 import {
   FirebaseOrderRepository,
   idempotencyDocumentId,
+  paperPositionDocumentId,
   type AdminFirestoreLike,
 } from '../server/repositories/firebaseOrderRepository.ts';
 import { FirebaseOrderOutboxRepository } from '../server/repositories/firebaseOrderOutboxRepository.ts';
@@ -51,6 +52,7 @@ const order = (): PaperOrder => ({
   symbol: 'MNQ',
   side: 'buy',
   quantity: 2,
+  requestedPrice: 21_000,
   filledQuantity: 0,
   state: 'RECEIVED',
   version: 0,
@@ -78,6 +80,7 @@ test('durable repository atomically persists transitions and rejects stale versi
     ownerUid: created.ownerUid,
     type: 'RISK_APPROVED',
     occurredAt: '2026-11-30T12:00:01.000Z',
+    price: 21_000,
   };
   const approved = await repository.appendEvent(event, 0);
   assert.equal(approved.state, 'RISK_APPROVED');
@@ -97,6 +100,25 @@ test('durable repository atomically persists transitions and rejects stale versi
     () => repository.appendEvent({ ...event, id: 'event-stale', type: 'SENT' }, 0),
     /version conflict/
   );
+
+  let progressed = await repository.appendEvent({
+    id: 'event-sent', orderId: approved.id, ownerUid: approved.ownerUid,
+    type: 'SENT', occurredAt: '2026-11-30T12:00:02.000Z',
+  }, approved.version);
+  progressed = await repository.appendEvent({
+    id: 'event-acknowledged', orderId: progressed.id, ownerUid: progressed.ownerUid,
+    type: 'ACKNOWLEDGED', occurredAt: '2026-11-30T12:00:03.000Z',
+  }, progressed.version);
+  const filled = await repository.appendEvent({
+    id: 'event-filled', orderId: progressed.id, ownerUid: progressed.ownerUid,
+    type: 'FILLED', occurredAt: '2026-11-30T12:00:04.000Z', filledQuantity: 2, price: 21_005,
+  }, progressed.version);
+  assert.equal(filled.state, 'FILLED');
+  const positionPath = `users/owner-1/paperPositions/${paperPositionDocumentId('account-1', 'MNQ')}`;
+  assert.equal(firestore.documents.get(positionPath)?.quantity, 2);
+  assert.equal((await repository.findPosition('owner-1', 'account-1', 'MNQ'))?.averagePrice, 21_005);
+  assert.equal((await repository.findFill('owner-1', 'event-filled'))?.positionAfter, 2);
+  assert.equal(await repository.findPosition('other-owner', 'account-1', 'MNQ'), null);
 });
 
 test('durable outbox fails closed on a stored ownership mismatch', async () => {

@@ -204,3 +204,13 @@ test('11. oversized share scopes are denied', async () => {
 test('12. cross-user ledger queries are denied', async () => {
   await assertFails(getDocs(collection(auth(OTHER), `users/${OWNER}/ledger`)));
 });
+
+test('server paper positions and fills are inaccessible to clients', async () => {
+  const db = auth(OWNER);
+  const position = doc(db, `users/${OWNER}/paperPositions/position-1`);
+  const fill = doc(db, `users/${OWNER}/paperFills/fill-1`);
+  await assertFails(getDoc(position));
+  await assertFails(setDoc(position, { ownerUid: OWNER, quantity: 100 }));
+  await assertFails(getDoc(fill));
+  await assertFails(setDoc(fill, { ownerUid: OWNER, orderId: 'forged' }));
+});

@@ -40,14 +40,23 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Expose an authenticated, user-scoped reconciliation endpoint.
 - [x] Test durable claims, duplicate processing, lease exclusion, and failure retention.
 
+### Milestone 4: Authoritative Positions and Fill Ledger
+
+- [x] Materialize user-, account-, and symbol-scoped positions from server fill events.
+- [x] Update order, position, and immutable fill records in one Firestore transaction.
+- [x] Calculate weighted entry prices, reversals, and realized P&L points server-side.
+- [x] Make fill replay idempotent across retries and process restarts.
+- [x] Expose authenticated, owner-scoped paper-position reads.
+- [x] Test partial fills, reversals, duplicate processing, persistence, and cross-user access.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
 - [x] Persist idempotency keys and enforce uniqueness.
 - [x] Add server-side risk evaluation, kill switch, quantity limits, price collars, session checks, and stale-quote rejection.
-- [ ] Reconcile orders and positions after retries, disconnects, and restarts.
+- [x] Reconcile orders and positions after retries, disconnects, and restarts.
 - [x] Use an outbox or queue so database state and execution requests cannot diverge silently.
-- [ ] Generate audit and ledger events on the server.
+- [x] Generate audit and ledger events on the server.
 
 ## Accounts and Billing
 

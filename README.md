@@ -36,7 +36,7 @@ GEMINI_API_KEY=your_key_if_ai_features_are_needed
 Use `PROGUARD_OWNER_EMAIL` in addition to, or instead of, the UID when appropriate.
 On the first verified owner sign-in, Demo Mode seeds empty Firestore account, payout, and firm-rule collections. Existing collections are never overwritten.
 
-Server authentication uses Firebase Admin with Application Default Credentials. For local development, export `GOOGLE_APPLICATION_CREDENTIALS` with the path to an uncommitted service-account file. Phase 2 multi-user paper-order endpoints live under `/api/v2`; legacy APIs remain restricted to the configured owner. Approved paper orders create a durable execution outbox record and may be resumed with `POST /api/v2/paper-orders/:orderId/reconcile`.
+Server authentication uses Firebase Admin with Application Default Credentials. For local development, export `GOOGLE_APPLICATION_CREDENTIALS` with the path to an uncommitted service-account file. Phase 2 multi-user paper-order endpoints live under `/api/v2`; legacy APIs remain restricted to the configured owner. Approved paper orders create a durable execution outbox record and may be resumed with `POST /api/v2/paper-orders/:orderId/reconcile`. Materialized positions are available from `GET /api/v2/paper-positions/:accountId/:symbol`.
 
 ## Verification
 

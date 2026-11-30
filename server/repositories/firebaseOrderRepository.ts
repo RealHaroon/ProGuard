@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { applyPaperOrderEvent, type PaperOrder, type PaperOrderEvent } from '../domain/orderLifecycle.ts';
 import { createPaperExecutionMessage } from '../domain/orderOutbox.ts';
+import { applyPaperFill, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
 import {
   DuplicateOrderError,
   OrderVersionConflictError,
@@ -41,6 +42,17 @@ function readOrder(snapshot: FirestoreSnapshot, ownerUid: string): PaperOrder | 
   return structuredClone(order);
 }
 
+function readPosition(snapshot: FirestoreSnapshot, ownerUid: string): PaperPosition | null {
+  if (!snapshot.exists) return null;
+  const position = snapshot.data() as unknown as PaperPosition;
+  if (!position || position.ownerUid !== ownerUid) throw new Error('Stored position ownership mismatch.');
+  return structuredClone(position);
+}
+
+export function paperPositionDocumentId(accountId: string, symbol: string): string {
+  return idempotencyDocumentId(`${accountId}:${symbol}`);
+}
+
 export class FirebaseOrderRepository implements OrderRepository {
   constructor(private readonly firestore: AdminFirestoreLike) {}
 
@@ -58,6 +70,14 @@ export class FirebaseOrderRepository implements OrderRepository {
 
   private outboxPath(ownerUid: string, messageId: string): string {
     return `users/${safeSegment(ownerUid, 'owner UID')}/paperOrderOutbox/${idempotencyDocumentId(messageId)}`;
+  }
+
+  private positionPath(ownerUid: string, accountId: string, symbol: string): string {
+    return `users/${safeSegment(ownerUid, 'owner UID')}/paperPositions/${paperPositionDocumentId(accountId, symbol)}`;
+  }
+
+  private fillPath(ownerUid: string, fillId: string): string {
+    return `users/${safeSegment(ownerUid, 'owner UID')}/paperFills/${idempotencyDocumentId(fillId)}`;
   }
 
   async create(order: PaperOrder): Promise<PaperOrder> {
@@ -107,6 +127,25 @@ export class FirebaseOrderRepository implements OrderRepository {
     return this.findById(ownerUid, orderId);
   }
 
+  async findPosition(ownerUid: string, accountId: string, symbol: string): Promise<PaperPosition | null> {
+    const snapshot = await this.firestore.doc(this.positionPath(ownerUid, accountId, symbol)).get();
+    const position = readPosition(snapshot, ownerUid);
+    if (position && (position.accountId !== accountId || position.symbol !== symbol)) {
+      throw new Error('Stored position identity mismatch.');
+    }
+    return position;
+  }
+
+  async findFill(ownerUid: string, fillId: string): Promise<PaperFillRecord | null> {
+    const snapshot = await this.firestore.doc(this.fillPath(ownerUid, fillId)).get();
+    if (!snapshot.exists) return null;
+    const fill = snapshot.data() as unknown as PaperFillRecord;
+    if (!fill || fill.ownerUid !== ownerUid || fill.id !== fillId) {
+      throw new Error('Stored fill ownership mismatch.');
+    }
+    return structuredClone(fill);
+  }
+
   async appendEvent(event: PaperOrderEvent, expectedVersion: number): Promise<PaperOrder> {
     const orderReference = this.firestore.doc(this.orderPath(event.ownerUid, event.orderId));
     const eventReference = this.firestore.doc(this.eventPath(event.ownerUid, event.id));
@@ -117,8 +156,27 @@ export class FirebaseOrderRepository implements OrderRepository {
       if (order.appliedEventIds.includes(event.id)) return order;
       if (order.version !== expectedVersion) throw new OrderVersionConflictError();
       const updated = applyPaperOrderEvent(order, event);
+      const isFill = event.type === 'PARTIALLY_FILLED' || event.type === 'FILLED';
+      const hasNewFill = isFill
+        && (event.filledQuantity ?? order.filledQuantity) > order.filledQuantity;
+      let fillResult: ReturnType<typeof applyPaperFill> | null = null;
+      let positionReference: ReturnType<AdminFirestoreLike['doc']> | null = null;
+      if (hasNewFill) {
+        positionReference = this.firestore.doc(
+          this.positionPath(event.ownerUid, order.accountId, order.symbol)
+        );
+        const position = readPosition(await transaction.get(positionReference), event.ownerUid);
+        fillResult = applyPaperFill(position, order, event);
+      }
       transaction.set(orderReference, updated);
       transaction.create(eventReference, { ...event, sequence: updated.version });
+      if (fillResult && positionReference) {
+        transaction.set(positionReference, fillResult.position);
+        transaction.create(
+          this.firestore.doc(this.fillPath(event.ownerUid, fillResult.fill.id)),
+          fillResult.fill
+        );
+      }
       if (event.type === 'RISK_APPROVED') {
         const message = createPaperExecutionMessage(updated, event.occurredAt);
         transaction.create(

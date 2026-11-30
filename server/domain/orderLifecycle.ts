@@ -18,7 +18,10 @@ export interface PaperOrder {
   symbol: string;
   side: PaperOrderSide;
   quantity: number;
+  requestedPrice: number;
+  approvedPrice?: number;
   filledQuantity: number;
+  averageFillPrice?: number;
   state: PaperOrderState;
   rejectionReason?: string;
   version: number;
@@ -34,6 +37,7 @@ export interface PaperOrderEvent {
   type: PaperOrderState;
   occurredAt: string;
   filledQuantity?: number;
+  price?: number;
   reason?: string;
 }
 
@@ -71,14 +75,33 @@ export function applyPaperOrderEvent(order: PaperOrder, event: PaperOrderEvent):
   if (event.type === 'FILLED' && nextFilled !== order.quantity) {
     throw new Error('A filled order must report the full cumulative quantity.');
   }
+  const isFill = event.type === 'PARTIALLY_FILLED' || event.type === 'FILLED';
+  const fillPrice = event.price ?? order.approvedPrice;
+  if (event.type === 'RISK_APPROVED' && (
+    typeof event.price !== 'number' || !Number.isFinite(event.price) || event.price <= 0
+  )) {
+    throw new Error('Risk approval requires a valid server price.');
+  }
+  if (isFill && (
+    typeof fillPrice !== 'number' || !Number.isFinite(fillPrice) || fillPrice <= 0
+  )) {
+    throw new Error('Fill events require a valid execution price.');
+  }
+  const fillDelta = nextFilled - order.filledQuantity;
+  const averageFillPrice = isFill && fillDelta > 0
+    ? ((order.averageFillPrice ?? 0) * order.filledQuantity + Number(fillPrice) * fillDelta) / nextFilled
+    : order.averageFillPrice;
 
-  return {
+  const updated: PaperOrder = {
     ...order,
     state: event.type,
     filledQuantity: nextFilled,
-    rejectionReason: event.type === 'REJECTED' ? event.reason || 'Order rejected.' : order.rejectionReason,
     version: order.version + 1,
     updatedAt: event.occurredAt,
     appliedEventIds: [...order.appliedEventIds, event.id],
   };
+  if (event.type === 'RISK_APPROVED') updated.approvedPrice = event.price;
+  if (averageFillPrice !== undefined) updated.averageFillPrice = averageFillPrice;
+  if (event.type === 'REJECTED') updated.rejectionReason = event.reason || 'Order rejected.';
+  return updated;
 }
