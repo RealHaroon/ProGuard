@@ -22,6 +22,7 @@ import {
   TradingAccount,
   UserProfileRecord,
 } from '../engine/types';
+import { apiFetch } from './apiClient';
 
 function cleanId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
@@ -98,65 +99,31 @@ export async function saveAccountCloud(uid: string, acct: TradingAccount, isNew:
   const id = cleanId(acct.id);
   const path = `users/${uid}/accounts/${id}`;
   try {
-    const ref = doc(db, 'users', uid, 'accounts', id);
-    if (isNew) {
-      await setDoc(ref, {
-        ownerId: uid,
-        accountName: acct.accountName.slice(0, 80),
-        firm: acct.firm.slice(0, 64),
-        accountType: acct.accountType.slice(0, 32),
-        broker: acct.broker,
-        startBalance: acct.rules.startBalance,
-        balance: acct.state.balance,
-        equity: acct.state.equity,
-        peakEquity: acct.state.peakEquity,
-        peakEodBalance: acct.state.peakEodBalance,
-        dayStartBalance: acct.state.dayStartBalance,
-        maxDrawdown: acct.rules.maxDrawdown,
-        dailyLossLimit: acct.rules.dailyLossLimit,
-        ddType: acct.rules.ddType,
-        lockAtStart: acct.rules.lockAtStart,
-        dailyBasis: acct.rules.dailyBasis,
-        maxContracts: Math.round(acct.maxContracts),
-        copierPolicy: acct.copierPolicy,
-        copierAck: acct.copierAck,
-        newsBlackoutMin: Math.round(acct.newsBlackoutMin),
-        ...(acct.consistencyPct !== null ? { consistencyPct: acct.consistencyPct } : {}),
-        minTradingDays: Math.round(acct.minTradingDays),
-        ...(acct.profitTarget !== null ? { profitTarget: acct.profitTarget } : {}),
-        ...(acct.verifiedOn ? { verifiedOn: acct.verifiedOn } : {}),
-        multiplier: acct.multiplier,
-        symbol: acct.symbol,
-        position: Math.round(acct.position),
-        avgPrice: acct.avgPrice,
-        pointValue: acct.pointValue,
-        safetyPct: acct.safetyPct,
-        status: acct.status,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        balance: acct.state.balance,
-        equity: acct.state.equity,
-        peakEquity: acct.state.peakEquity,
-        peakEodBalance: acct.state.peakEodBalance,
-        dayStartBalance: acct.state.dayStartBalance,
-        broker: acct.broker,
-        multiplier: acct.multiplier,
-        position: Math.round(acct.position),
-        avgPrice: acct.avgPrice,
-        status: acct.status,
-        copierAck: acct.copierAck,
-        ...(acct.verifiedOn ? { verifiedOn: acct.verifiedOn } : {}),
-        maxContracts: Math.round(acct.maxContracts),
-        copierPolicy: acct.copierPolicy,
-        safetyPct: acct.safetyPct,
-        updatedAt: serverTimestamp(),
-      });
+    const response = await apiFetch(isNew ? '/api/v2/accounts' : `/api/v2/accounts/${encodeURIComponent(id)}`, {
+      method: isNew ? 'POST' : 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...acct, id }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `Account request failed with status ${response.status}.`);
     }
   } catch (err) {
     handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function archiveAccountCloud(uid: string, accountId: string): Promise<void> {
+  const id = cleanId(accountId);
+  const path = `users/${uid}/accounts/${id}`;
+  try {
+    const response = await apiFetch(`/api/v2/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `Account archive failed with status ${response.status}.`);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
@@ -334,7 +301,7 @@ export function subscribeUserWorkspace(
   const unsubAccounts = onSnapshot(
     query(collection(db, 'users', uid, 'accounts'), where('ownerId', '==', uid)),
     (snap) => {
-      const list: TradingAccount[] = snap.docs.map((docSnap) => {
+      const list: TradingAccount[] = snap.docs.filter((docSnap) => !docSnap.data().archivedAt).map((docSnap) => {
         const d = docSnap.data();
         return {
           id: docSnap.id,

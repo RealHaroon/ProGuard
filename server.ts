@@ -57,6 +57,7 @@ import { registerTradingViewRoutes } from './server/routes/tradingViewRoutes.ts'
 import { registerPaperOrderRoutes } from './server/routes/paperOrderRoutes.ts';
 import { registerBillingRoutes, registerStripeWebhookRoute } from './server/routes/billingRoutes.ts';
 import { registerOperationsRoutes } from './server/routes/operationsRoutes.ts';
+import { registerAccountRoutes } from './server/routes/accountRoutes.ts';
 import { ServiceTelemetry, structuredLog } from './server/observability.ts';
 
 dotenv.config();
@@ -618,6 +619,7 @@ async function startServer() {
   registerOperationsRoutes(app, telemetry);
   app.use('/api', apiRateLimit, requireDemoOwner);
   registerBillingRoutes(app, DEMO_MODE);
+  registerAccountRoutes(app, DEMO_MODE);
   registerPaperOrderRoutes(app, {
     enforceEntitlements: !DEMO_MODE,
     getQuote: (symbol) => {

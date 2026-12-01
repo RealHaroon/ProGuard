@@ -215,21 +215,8 @@ service cloud.firestore {
       match /accounts/{accountId} {
         allow get: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
-        allow create: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId)
-          && isValidTradingAccount(incoming(), userId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId)
-          && isValidTradingAccount(incoming(), userId)
-          && incoming().ownerId == existing().ownerId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'balance', 'equity', 'peakEquity', 'peakEodBalance', 'dayStartBalance',
-            'broker', 'multiplier', 'position', 'avgPrice', 'status', 'copierAck',
-            'verifiedOn', 'maxContracts', 'copierPolicy', 'safetyPct', 'updatedAt'
-          ]);
-        allow delete: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId);
+        // Account mutations are server-authoritative through /api/v2/accounts.
+        allow create, update, delete: if false;
       }
 
       match /ledger/{entryId} {

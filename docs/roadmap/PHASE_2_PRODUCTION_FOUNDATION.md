@@ -69,6 +69,16 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Run bounded reconciliation batches without one failed order stopping the remaining work.
 - [x] Document scheduler setup, alerts, incident response, rollback, retention, and restore drills.
 
+### Milestone 7: Server-Authoritative Account Management
+
+- [x] Add authenticated, owner-scoped account list, create, update, and archive endpoints.
+- [x] Validate account identifiers, financial values, risk settings, brokers, and instruments on the server.
+- [x] Enforce subscription account quotas transactionally during account creation.
+- [x] Prevent browser clients from writing account documents directly through Firestore rules.
+- [x] Route account creation and legacy simulated-state updates through the authenticated API.
+- [x] Require flat positions before an account can be archived and retain archived records for auditability.
+- [x] Test validation, quota enforcement, duplicate IDs, owner partitioning, updates, and archive safety.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
@@ -85,6 +95,7 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Verify Stripe webhook signatures from the raw body.
 - [x] Process subscription events idempotently and derive entitlements server-side.
 - [x] Enforce account and feature limits in the API, not only in the UI.
+- [x] Make account lifecycle mutations server-authoritative and deny direct browser writes.
 
 ## Quality and Operations
 

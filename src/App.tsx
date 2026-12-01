@@ -2406,7 +2406,7 @@ function ProGuardApp() {
     }
   };
 
-  const handleAddAccount = (input: {
+  const handleAddAccount = async (input: {
     accountName: string;
     firm: string;
     broker?: BrokerKind;
@@ -2464,8 +2464,26 @@ function ProGuardApp() {
       safetyPct: 0.85,
       status: 'protected',
     };
-    setAccounts((prev) => [...prev, newAcct]);
-    if (user && user.emailVerified) void saveAccountCloud(user.uid, newAcct, true);
+    if (!user?.emailVerified) {
+      setBanner({ text: 'Verify your email before adding a trading account.', tone: 'warn' });
+      return;
+    }
+    try {
+      await saveAccountCloud(user.uid, newAcct, true);
+      setAccounts((prev) => prev.some((account) => account.id === newAcct.id) ? prev : [...prev, newAcct]);
+      setBanner({ text: `${newAcct.accountName} was added and protected.`, tone: 'good' });
+    } catch (error) {
+      let message = 'The account could not be added.';
+      if (error instanceof Error) {
+        try {
+          const parsed = JSON.parse(error.message);
+          message = parsed.error || message;
+        } catch {
+          message = error.message || message;
+        }
+      }
+      setBanner({ text: message, tone: 'warn' });
+    }
   };
 
   const handleVerifyLedger = async () => {

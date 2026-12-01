@@ -110,7 +110,7 @@ interface RiskConsoleViewProps {
     startBalance: number;
     maxDrawdown: number;
     dailyLossLimit: number;
-  }) => void;
+  }) => Promise<void>;
 }
 
 type PortionId = 'summary' | 'accounts' | 'goal_chart' | 'alerts' | 'simulator';
@@ -599,14 +599,14 @@ export const RiskConsoleView: React.FC<RiskConsoleViewProps> = ({
               {/* Add Account Panel */}
               {showAdd && (
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault();
                     const chosenSym =
                       newSymbol === '__CUSTOM__'
                         ? customSymbol.trim().toUpperCase() || 'CUSTOM'
                         : newSymbol;
                     const spec = getInstrumentSpec(chosenSym);
-                    onAddAccount({
+                    await onAddAccount({
                       accountName: newName.trim() || 'New Prop Account',
                       firm: newFirm,
                       broker: newBroker,

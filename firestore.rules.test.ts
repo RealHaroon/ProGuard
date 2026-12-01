@@ -86,11 +86,11 @@ before(async () => {
 
 after(async () => environment.cleanup());
 
-test('verified owner can create and read a valid account', async () => {
+test('verified owner can read but cannot directly create an account', async () => {
   const db = auth(OWNER);
   const ref = doc(db, `users/${OWNER}/accounts/positive`);
-  await assertSucceeds(setDoc(ref, account()));
-  await assertSucceeds(getDoc(ref));
+  await assertFails(setDoc(ref, account()));
+  await assertSucceeds(getDoc(doc(db, `users/${OWNER}/accounts/seed`)));
 });
 
 test('1. unauthenticated account reads are denied', async () => {
