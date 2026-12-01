@@ -59,6 +59,16 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Enforce account and paper-trading limits at the production API boundary.
 - [x] Test signatures, tampering, event replay, out-of-order delivery, checkout metadata, and limits.
 
+### Milestone 6: Observability and Durable Reconciliation
+
+- [x] Propagate validated request IDs and emit structured JSON request/error logs.
+- [x] Record bounded request, latency, memory, and reconciliation metrics.
+- [x] Add a public readiness probe backed by a cached Firestore dependency check.
+- [x] Protect metrics and scheduler endpoints with a separate constant-time bearer check.
+- [x] Discover pending work and expired leases through an indexed Firestore collection-group query.
+- [x] Run bounded reconciliation batches without one failed order stopping the remaining work.
+- [x] Document scheduler setup, alerts, incident response, rollback, retention, and restore drills.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
@@ -82,7 +92,7 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [ ] Add integration, browser, replay, restart, duplicate-order, and failure-path tests.
 - [ ] Establish staging and production projects with separate data and secrets.
 - [ ] Add structured logs, request IDs, metrics, alerting, backups, and restore drills.
-- [ ] Document incident response, rollback, data retention, and support procedures.
+- [x] Document incident response, rollback, data retention, and support procedures.
 
 ## Exit Criteria
 

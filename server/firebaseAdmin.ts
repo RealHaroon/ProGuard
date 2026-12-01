@@ -14,6 +14,8 @@ interface FirebaseAdminRuntime {
   };
   firestore: {
     doc(path: string): any;
+    collection(path: string): any;
+    collectionGroup(collectionId: string): any;
     runTransaction<T>(handler: (transaction: any) => Promise<T>): Promise<T>;
   };
 }
@@ -48,7 +50,12 @@ async function initializeFirebaseAdmin(): Promise<FirebaseAdminRuntime> {
 }
 
 async function getRuntime(): Promise<FirebaseAdminRuntime> {
-  runtimePromise ??= initializeFirebaseAdmin();
+  if (!runtimePromise) {
+    runtimePromise = initializeFirebaseAdmin().catch((error) => {
+      runtimePromise = null;
+      throw error;
+    });
+  }
   return runtimePromise;
 }
 

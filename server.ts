@@ -56,6 +56,8 @@ import { validateCopierDispatch, validateOrderInput } from './server/requestVali
 import { registerTradingViewRoutes } from './server/routes/tradingViewRoutes.ts';
 import { registerPaperOrderRoutes } from './server/routes/paperOrderRoutes.ts';
 import { registerBillingRoutes, registerStripeWebhookRoute } from './server/routes/billingRoutes.ts';
+import { registerOperationsRoutes } from './server/routes/operationsRoutes.ts';
+import { ServiceTelemetry, structuredLog } from './server/observability.ts';
 
 dotenv.config();
 
@@ -609,8 +611,11 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 async function startServer() {
   const app = express();
+  const telemetry = new ServiceTelemetry();
+  app.use(telemetry.requestMiddleware);
   registerStripeWebhookRoute(app, DEMO_MODE);
   app.use(express.json({ limit: '1mb' }));
+  registerOperationsRoutes(app, telemetry);
   app.use('/api', apiRateLimit, requireDemoOwner);
   registerBillingRoutes(app, DEMO_MODE);
   registerPaperOrderRoutes(app, {
@@ -3478,7 +3483,11 @@ async function startServer() {
       ? String((error as { type?: unknown }).type)
       : '';
     const status = errorType === 'entity.too.large' ? 413 : error instanceof SyntaxError ? 400 : 500;
-    if (status === 500) console.error('Unhandled API error:', error);
+    if (status === 500) structuredLog('ERROR', 'unhandled_api_error', {
+      requestId: res.locals.requestId,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+      errorMessage: error instanceof Error ? error.message.slice(0, 500) : 'Unknown server error',
+    });
     res.status(status).json({
       ok: false,
       error: status === 413
@@ -3569,12 +3578,42 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ProGuard server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    structuredLog('INFO', 'server_started', { port: PORT, nodeEnv: process.env.NODE_ENV || 'development' });
   });
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    structuredLog('INFO', 'server_shutdown_started', { signal });
+    const deadline = setTimeout(() => {
+      structuredLog('ERROR', 'server_shutdown_timeout', { signal });
+      httpServer.closeAllConnections();
+      process.exit(1);
+    }, 10_000);
+    deadline.unref();
+    httpServer.close((error) => {
+      clearTimeout(deadline);
+      if (error) {
+        structuredLog('ERROR', 'server_shutdown_failed', {
+          signal,
+          errorName: error.name,
+          errorMessage: error.message.slice(0, 500),
+        });
+        process.exit(1);
+      }
+      structuredLog('INFO', 'server_shutdown_complete', { signal });
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start ProGuard server:', err);
+  structuredLog('ERROR', 'server_start_failed', {
+    errorName: err instanceof Error ? err.name : 'UnknownError',
+    errorMessage: err instanceof Error ? err.message.slice(0, 500) : 'Unknown startup error',
+  });
   process.exit(1);
 });

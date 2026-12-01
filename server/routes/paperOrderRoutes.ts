@@ -34,18 +34,23 @@ function asyncRoute(
 }
 
 async function resources() {
-  resourcesPromise ??= (async () => {
-    const firestore = await getAdminFirestore();
-    const repository = new FirebaseOrderRepository(firestore);
-    const outbox = new FirebaseOrderOutboxRepository(firestore);
-    return {
-      firestore,
-      repository,
-      service: new PaperOrderService(repository),
-      worker: new PaperOrderReconciliationWorker(repository, outbox),
-      billing: new FirebaseBillingRepository(firestore),
-    };
-  })();
+  if (!resourcesPromise) {
+    resourcesPromise = (async () => {
+      const firestore = await getAdminFirestore();
+      const repository = new FirebaseOrderRepository(firestore);
+      const outbox = new FirebaseOrderOutboxRepository(firestore);
+      return {
+        firestore,
+        repository,
+        service: new PaperOrderService(repository),
+        worker: new PaperOrderReconciliationWorker(repository, outbox),
+        billing: new FirebaseBillingRepository(firestore),
+      };
+    })().catch((error) => {
+      resourcesPromise = null;
+      throw error;
+    });
+  }
   return resourcesPromise;
 }
 

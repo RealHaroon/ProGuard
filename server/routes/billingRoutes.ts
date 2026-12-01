@@ -16,7 +16,14 @@ const stripePrices = () => ({
 
 let repositoryPromise: Promise<FirebaseBillingRepository> | null = null;
 async function repository() {
-  repositoryPromise ??= getAdminFirestore().then((firestore) => new FirebaseBillingRepository(firestore));
+  if (!repositoryPromise) {
+    repositoryPromise = getAdminFirestore()
+      .then((firestore) => new FirebaseBillingRepository(firestore))
+      .catch((error) => {
+        repositoryPromise = null;
+        throw error;
+      });
+  }
   return repositoryPromise;
 }
 

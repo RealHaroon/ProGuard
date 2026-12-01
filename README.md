@@ -40,6 +40,8 @@ Server authentication uses Firebase Admin with Application Default Credentials. 
 
 Production billing uses authenticated `/api/v2/billing/*` endpoints and the raw-body Stripe webhook at `/api/billing/webhook`. Configure the Stripe secret, webhook secret, and all six Price IDs from `.env.example`; only verified webhook events can change entitlements. See [Billing Authority](./docs/architecture/PHASE_2_BILLING_AUTHORITY.md).
 
+Operational endpoints include public `GET /api/ready` and internal metrics/reconciliation routes protected by `PROGUARD_INTERNAL_TOKEN`. Deploy the Firestore indexes and scheduler using [Observability and Scheduled Jobs](./docs/operations/OBSERVABILITY_AND_JOBS.md); incident and restore procedures are in the [Recovery Runbook](./docs/operations/INCIDENT_AND_RECOVERY_RUNBOOK.md).
+
 ## Verification
 
 ```bash

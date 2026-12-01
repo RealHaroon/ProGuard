@@ -31,6 +31,45 @@ export class FirebaseOrderOutboxRepository implements OrderOutboxRepository {
     });
   }
 
+  async listDue(now: Date, limit: number): Promise<Array<{ ownerUid: string; messageId: string }>> {
+    if (!this.firestore.collectionGroup) throw new Error('Firestore outbox discovery is unavailable.');
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const [pendingSnapshot, expiredSnapshot] = await Promise.all([
+      this.firestore.collectionGroup('paperOrderOutbox')
+        .where('status', '==', 'PENDING')
+        .where('availableAt', '<=', now.toISOString())
+        .orderBy('availableAt', 'asc')
+        .limit(safeLimit)
+        .get(),
+      this.firestore.collectionGroup('paperOrderOutbox')
+        .where('status', '==', 'PROCESSING')
+        .where('leaseUntil', '<=', now.toISOString())
+        .orderBy('leaseUntil', 'asc')
+        .limit(safeLimit)
+        .get(),
+    ]);
+    const candidates = [...(pendingSnapshot.docs || []), ...(expiredSnapshot.docs || [])];
+    const due: Array<{ ownerUid: string; messageId: string; dueAt: string }> = [];
+    for (const document of candidates) {
+      const message = document.data() as OrderOutboxMessage;
+      if (!message || typeof message.ownerUid !== 'string' || typeof message.id !== 'string') continue;
+      if (!['PENDING', 'PROCESSING'].includes(message.status)) continue;
+      if (Date.parse(message.availableAt) > now.getTime()) continue;
+      if (message.status === 'PROCESSING' && (
+        !message.leaseUntil || Date.parse(message.leaseUntil) > now.getTime()
+      )) continue;
+      due.push({
+        ownerUid: message.ownerUid,
+        messageId: message.id,
+        dueAt: message.status === 'PROCESSING' ? message.leaseUntil || message.availableAt : message.availableAt,
+      });
+    }
+    return due
+      .sort((left, right) => left.dueAt.localeCompare(right.dueAt))
+      .slice(0, safeLimit)
+      .map(({ ownerUid, messageId }) => ({ ownerUid, messageId }));
+  }
+
   async claim(ownerUid: string, messageId: string, now: Date, leaseMs: number) {
     const reference = this.firestore.doc(this.path(ownerUid, messageId));
     return this.firestore.runTransaction(async (transaction) => {

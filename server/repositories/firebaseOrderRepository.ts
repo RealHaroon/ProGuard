@@ -24,6 +24,7 @@ export interface AdminFirestoreLike {
     get(): Promise<FirestoreSnapshot>;
   };
   runTransaction<T>(handler: (transaction: FirestoreTransaction) => Promise<T>): Promise<T>;
+  collectionGroup?(collectionId: string): any;
 }
 
 function safeSegment(value: string, label: string): string {
