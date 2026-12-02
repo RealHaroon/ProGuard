@@ -17,6 +17,7 @@ import {
   PersistedExecutiveMeeting,
   PersistedMentorMember,
   PersistedSupportTicket,
+  type PersistedWatchdogEvent,
   saveDurableState,
 } from './server/persistentStore.ts';
 import { generateLocalBridgeScript } from './server/localBridgeTemplate.ts';
@@ -59,12 +60,18 @@ import { registerBillingRoutes, registerStripeWebhookRoute } from './server/rout
 import { registerOperationsRoutes } from './server/routes/operationsRoutes.ts';
 import { registerAccountRoutes } from './server/routes/accountRoutes.ts';
 import { ServiceTelemetry, structuredLog } from './server/observability.ts';
+import {
+  createScopedProxy,
+  requiresTenantRuntime,
+  TenantRuntimeRegistry,
+} from './server/tenantRuntimeRegistry.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
+const LEGACY_RUNTIME_OWNER = (process.env.PROGUARD_OWNER_UID || '').trim() || 'legacy-automation';
 
 function asyncRoute(
   handler: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>
@@ -246,8 +253,6 @@ interface SyncedCloudAccount {
   status: string;
 }
 
-const syncedCloudAccounts = new Map<string, SyncedCloudAccount>();
-
 type Regime = 'normal' | 'trend_up' | 'flash_drop' | 'volatile';
 
 const marketState = {
@@ -279,14 +284,6 @@ function getLatencyReport() {
   };
 }
 
-const watchdogState = {
-  armed: durableState.watchdogArmed,
-  graceSec: durableState.watchdogGraceSec,
-  lastHeartbeatMs: Date.now(),
-  openPositionsCount: 3,
-  autoFlattenTriggered: false,
-};
-
 interface EncryptedBrokerSession {
   mode: ExtendedBrokerKind;
   accountSpec: string;
@@ -297,17 +294,6 @@ interface EncryptedBrokerSession {
   transport: string;
   sentOrderIds: Set<string>;
 }
-
-const brokerSession: EncryptedBrokerSession = {
-  mode: 'Simulated',
-  accountSpec: 'SIM-DEMO-01',
-  accountId: 7,
-  baseUrl: '',
-  encryptedToken: null,
-  connectedAt: new Date().toISOString(),
-  transport: 'simulated',
-  sentOrderIds: new Set<string>(),
-};
 
 // Independent Per-Account Broker Session Registry (#12 true multi-account routing)
 interface AccountBrokerBinding {
@@ -322,32 +308,6 @@ interface AccountBrokerBinding {
   adapter: ProtocolAdapter | null;
   connectedAt: string;
 }
-
-const accountBindings = new Map<string, AccountBrokerBinding>();
-const activeAdapters: Record<Exclude<ExtendedBrokerKind, 'Simulated' | 'Rithmic'>, ProtocolAdapter> = {
-  TradovateDemo: createBrokerAdapter('TradovateDemo'),
-  TradovateLive: createBrokerAdapter('TradovateLive'),
-  ProjectX: createBrokerAdapter('ProjectX'),
-  NinjaTrader: createBrokerAdapter('NinjaTrader'),
-  MetaTrader5: createBrokerAdapter('MetaTrader5'),
-  MetaTrader4: createBrokerAdapter('MetaTrader4'),
-  cTrader: createBrokerAdapter('cTrader'),
-  InteractiveBrokers: createBrokerAdapter('InteractiveBrokers'),
-  DXtrade: createBrokerAdapter('DXtrade'),
-  TradeLocker: createBrokerAdapter('TradeLocker'),
-  MatchTrader: createBrokerAdapter('MatchTrader'),
-  TradingView: createBrokerAdapter('TradingView'),
-  SierraChart: createBrokerAdapter('SierraChart'),
-  CQG: createBrokerAdapter('CQG'),
-  TradeStation: createBrokerAdapter('TradeStation'),
-  OANDA: createBrokerAdapter('OANDA'),
-  Alpaca: createBrokerAdapter('Alpaca'),
-  Ironbeam: createBrokerAdapter('Ironbeam'),
-  Quantower: createBrokerAdapter('Quantower'),
-  MultiCharts: createBrokerAdapter('MultiCharts'),
-  CryptoExchange: createBrokerAdapter('CryptoExchange'),
-  FIX44: createBrokerAdapter('FIX44'),
-};
 
 class SimulatedAdapter {
   private pos: Record<string, number> = {};
@@ -369,8 +329,114 @@ class SimulatedAdapter {
   }
 }
 
-const serverSimAdapter = new SimulatedAdapter();
-const rithmicAdapter = new RithmicBrokerAdapter();
+type ActiveAdapterRegistry = Record<Exclude<ExtendedBrokerKind, 'Simulated' | 'Rithmic'>, ProtocolAdapter>;
+
+interface TenantRuntime {
+  ownerUid: string;
+  watchdogState: {
+    armed: boolean;
+    graceSec: number;
+    lastHeartbeatMs: number;
+    openPositionsCount: number;
+    autoFlattenTriggered: boolean;
+  };
+  watchdogEvents: PersistedWatchdogEvent[];
+  brokerSession: EncryptedBrokerSession;
+  accountBindings: Map<string, AccountBrokerBinding>;
+  activeAdapters: ActiveAdapterRegistry | null;
+  serverSimAdapter: SimulatedAdapter | null;
+  rithmicAdapter: RithmicBrokerAdapter | null;
+  syncedCloudAccounts: Map<string, SyncedCloudAccount>;
+  cloud: {
+    enabled: boolean;
+    desktopTerminalConnected: boolean;
+    ticksEvaluated: number;
+    lastSweepAt: string | null;
+    events: PersistedCloudEnforcerEvent[];
+    sweepInFlight: boolean;
+  };
+  eventClients: Set<express.Response>;
+}
+
+function createActiveAdapters(): ActiveAdapterRegistry {
+  return {
+    TradovateDemo: createBrokerAdapter('TradovateDemo'),
+    TradovateLive: createBrokerAdapter('TradovateLive'),
+    ProjectX: createBrokerAdapter('ProjectX'),
+    NinjaTrader: createBrokerAdapter('NinjaTrader'),
+    MetaTrader5: createBrokerAdapter('MetaTrader5'),
+    MetaTrader4: createBrokerAdapter('MetaTrader4'),
+    cTrader: createBrokerAdapter('cTrader'),
+    InteractiveBrokers: createBrokerAdapter('InteractiveBrokers'),
+    DXtrade: createBrokerAdapter('DXtrade'),
+    TradeLocker: createBrokerAdapter('TradeLocker'),
+    MatchTrader: createBrokerAdapter('MatchTrader'),
+    TradingView: createBrokerAdapter('TradingView'),
+    SierraChart: createBrokerAdapter('SierraChart'),
+    CQG: createBrokerAdapter('CQG'),
+    TradeStation: createBrokerAdapter('TradeStation'),
+    OANDA: createBrokerAdapter('OANDA'),
+    Alpaca: createBrokerAdapter('Alpaca'),
+    Ironbeam: createBrokerAdapter('Ironbeam'),
+    Quantower: createBrokerAdapter('Quantower'),
+    MultiCharts: createBrokerAdapter('MultiCharts'),
+    CryptoExchange: createBrokerAdapter('CryptoExchange'),
+    FIX44: createBrokerAdapter('FIX44'),
+  };
+}
+
+const tenantRuntimes = new TenantRuntimeRegistry<TenantRuntime>((ownerUid) => ({
+  ownerUid,
+  watchdogState: {
+    armed: durableState.watchdogArmed,
+    graceSec: durableState.watchdogGraceSec,
+    lastHeartbeatMs: Date.now(),
+    openPositionsCount: 0,
+    autoFlattenTriggered: false,
+  },
+  watchdogEvents: [],
+  brokerSession: {
+    mode: 'Simulated',
+    accountSpec: 'SIM-DEMO-01',
+    accountId: 7,
+    baseUrl: '',
+    encryptedToken: null,
+    connectedAt: new Date().toISOString(),
+    transport: 'simulated',
+    sentOrderIds: new Set<string>(),
+  },
+  accountBindings: new Map(),
+  activeAdapters: null,
+  serverSimAdapter: null,
+  rithmicAdapter: null,
+  syncedCloudAccounts: new Map(),
+  cloud: {
+    enabled: durableState.cloudEnforcerEnabled,
+    desktopTerminalConnected: true,
+    ticksEvaluated: 0,
+    lastSweepAt: null,
+    events: [],
+    sweepInFlight: false,
+  },
+  eventClients: new Set(),
+}));
+
+const watchdogState = createScopedProxy(tenantRuntimes, (runtime) => runtime.watchdogState);
+const watchdogEvents = createScopedProxy(tenantRuntimes, (runtime) => runtime.watchdogEvents);
+const brokerSession = createScopedProxy(tenantRuntimes, (runtime) => runtime.brokerSession);
+const accountBindings = createScopedProxy(tenantRuntimes, (runtime) => runtime.accountBindings);
+const activeAdapters = createScopedProxy(tenantRuntimes, (runtime) => (
+  runtime.activeAdapters ||= createActiveAdapters()
+));
+const serverSimAdapter = createScopedProxy(tenantRuntimes, (runtime) => (
+  runtime.serverSimAdapter ||= new SimulatedAdapter()
+));
+const rithmicAdapter = createScopedProxy(tenantRuntimes, (runtime) => (
+  runtime.rithmicAdapter ||= new RithmicBrokerAdapter()
+));
+const syncedCloudAccounts = createScopedProxy(tenantRuntimes, (runtime) => runtime.syncedCloudAccounts);
+const cloudRuntime = createScopedProxy(tenantRuntimes, (runtime) => runtime.cloud);
+const tenantEventClients = createScopedProxy(tenantRuntimes, (runtime) => runtime.eventClients);
 
 // Live Economic Calendar cache (10 minute TTL)
 interface NormalizedCalEvent {
@@ -459,7 +525,7 @@ async function executeServerWatchdogFlatten(customReason?: string) {
   const elapsedUs = Math.round((Number(process.hrtime.bigint() - t0) / 1000) * 10) / 10;
   recordLatencyUs(elapsedUs);
   const reason = customReason || `Client heartbeat lost > ${watchdogState.graceSec}s; server watchdog flattened positions.`;
-  durableState.watchdogEvents = [
+  const nextWatchdogEvents = [
     {
       id: `wd-${Date.now()}`,
       ts: new Date().toISOString(),
@@ -467,9 +533,9 @@ async function executeServerWatchdogFlatten(customReason?: string) {
       accountsFlattened: Math.max(1, accountBindings.size),
       latencyUs: elapsedUs,
     },
-    ...durableState.watchdogEvents,
+    ...watchdogEvents,
   ].slice(0, 25);
-  saveDurableState(durableState);
+  watchdogEvents.splice(0, watchdogEvents.length, ...nextWatchdogEvents);
 
   const eventPayload = JSON.stringify({
     type: 'watchdog_flatten',
@@ -477,7 +543,7 @@ async function executeServerWatchdogFlatten(customReason?: string) {
     latencyUs: elapsedUs,
     ts: Date.now(),
   });
-  for (const res of sseClients) {
+  for (const res of tenantEventClients) {
     res.write(`data: ${eventPayload}\n\n`);
   }
   appendServerAuditEntry({
@@ -492,10 +558,9 @@ async function executeServerWatchdogFlatten(customReason?: string) {
   return { reason, latencyUs: elapsedUs };
 }
 
-async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<PersistedCloudEnforcerEvent[]> {
-  if (!durableState.cloudEnforcerEnabled) return [];
-  durableState.cloudEnforcerTicksEvaluated += 1;
-  durableState.cloudEnforcerLastSweepAt = new Date().toISOString();
+async function performCloudIndependentRiskSweep(manualTrigger: boolean): Promise<PersistedCloudEnforcerEvent[]> {
+  cloudRuntime.ticksEvaluated += 1;
+  cloudRuntime.lastSweepAt = new Date().toISOString();
   const triggeredEvents: PersistedCloudEnforcerEvent[] = [];
 
   for (const acct of syncedCloudAccounts.values()) {
@@ -538,13 +603,13 @@ async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<Pers
         accountName: acct.accountName,
         trigger: triggerName,
         detail: `${triggerName} executed server-side (desktop terminal ${
-          durableState.desktopTerminalConnected ? 'online' : 'CLOSED / offline'
+          cloudRuntime.desktopTerminalConnected ? 'online' : 'CLOSED / offline'
         }).`,
         savedUsd,
-        terminalWasOffline: !durableState.desktopTerminalConnected,
+        terminalWasOffline: !cloudRuntime.desktopTerminalConnected,
       };
       triggeredEvents.push(ev);
-      durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+      cloudRuntime.events = [ev, ...cloudRuntime.events].slice(0, 40);
       appendServerAuditEntry({
         category: 'cloud_enforcer',
         outcome: 'saved',
@@ -556,7 +621,7 @@ async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<Pers
         estimatedSavedUsd: savedUsd,
         source: 'cloud_enforcer',
       });
-      for (const res of sseClients) {
+      for (const res of tenantEventClients) {
         res.write(
           `data: ${JSON.stringify({
             type: 'cloud_flatten',
@@ -578,34 +643,60 @@ async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<Pers
       accountName: `${syncedCloudAccounts.size} Protected Accounts`,
       trigger: 'Cloud Sweep Verified',
       detail: `Server-side cloud risk check passed across ${syncedCloudAccounts.size} synced account(s) (Desktop terminal ${
-        durableState.desktopTerminalConnected ? 'online' : 'CLOSED / OFFLINE'
+        cloudRuntime.desktopTerminalConnected ? 'online' : 'CLOSED / OFFLINE'
       }).`,
       savedUsd: 0,
-      terminalWasOffline: !durableState.desktopTerminalConnected,
+      terminalWasOffline: !cloudRuntime.desktopTerminalConnected,
     };
-    durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+    cloudRuntime.events = [ev, ...cloudRuntime.events].slice(0, 40);
     triggeredEvents.push(ev);
   }
-  saveDurableState(durableState);
   return triggeredEvents;
+}
+
+async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<PersistedCloudEnforcerEvent[]> {
+  if (!cloudRuntime.enabled || cloudRuntime.sweepInFlight) return [];
+  cloudRuntime.sweepInFlight = true;
+  try {
+    return await performCloudIndependentRiskSweep(manualTrigger);
+  } finally {
+    cloudRuntime.sweepInFlight = false;
+  }
 }
 
 setInterval(() => {
   if (marketState.streaming) {
     stepMarketPrice();
   }
-  if (durableState.cloudEnforcerEnabled && syncedCloudAccounts.size > 0) {
-    void runCloudIndependentRiskSweep(false);
-  }
-  if (
-    watchdogState.armed &&
-    watchdogState.openPositionsCount > 0 &&
-    !watchdogState.autoFlattenTriggered &&
-    Date.now() - watchdogState.lastHeartbeatMs > watchdogState.graceSec * 1000
-  ) {
-    void executeServerWatchdogFlatten();
+  for (const [ownerUid, runtime] of tenantRuntimes.entries()) {
+    tenantRuntimes.run(ownerUid, () => {
+      if (runtime.cloud.enabled && runtime.syncedCloudAccounts.size > 0) {
+        void runCloudIndependentRiskSweep(false);
+      }
+      if (
+        runtime.watchdogState.armed &&
+        runtime.watchdogState.openPositionsCount > 0 &&
+        !runtime.watchdogState.autoFlattenTriggered &&
+        Date.now() - runtime.watchdogState.lastHeartbeatMs > runtime.watchdogState.graceSec * 1000
+      ) {
+        void executeServerWatchdogFlatten();
+      }
+    });
   }
 }, 700);
+
+const tenantRuntimeCleanup = setInterval(() => {
+  tenantRuntimes.sweepIdle(30 * 60_000, (runtime) => (
+    runtime.eventClients.size === 0
+    && runtime.accountBindings.size === 0
+    && runtime.brokerSession.mode === 'Simulated'
+    && runtime.brokerSession.sentOrderIds.size === 0
+    && runtime.syncedCloudAccounts.size === 0
+    && runtime.watchdogState.openPositionsCount === 0
+    && !runtime.cloud.sweepInFlight
+  ));
+}, 60_000);
+tenantRuntimeCleanup.unref();
 
 // ---------------------------------------------------------------------------
 // 4. Express App & API Routes
@@ -618,6 +709,12 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
   registerOperationsRoutes(app, telemetry);
   app.use('/api', apiRateLimit, requireDemoOwner);
+  app.use('/api', (req, res, next) => {
+    const ownerUid = res.locals.auth?.uid;
+    if (typeof ownerUid !== 'string' || !ownerUid) return next();
+    if (!requiresTenantRuntime(req.path)) return next();
+    tenantRuntimes.run(ownerUid, next);
+  });
   registerBillingRoutes(app, DEMO_MODE);
   registerAccountRoutes(app, DEMO_MODE);
   registerPaperOrderRoutes(app, {
@@ -634,13 +731,27 @@ async function startServer() {
     },
   });
 
+  app.get('/api/v2/runtime/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    tenantEventClients.add(res);
+    res.write(`data: ${JSON.stringify({ type: 'runtime_connected', timestamp: new Date().toISOString() })}\n\n`);
+    const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 20_000);
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      tenantEventClients.delete(res);
+    });
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       serverTime: new Date().toISOString(),
       latency: getLatencyReport(),
-      brokerMode: brokerSession.mode,
-      boundAccountsCount: accountBindings.size,
+      brokerMode: 'tenant_scoped',
+      boundAccountsCount: 0,
       durableStoreActive: true,
       demoMode: DEMO_MODE,
       executionPolicy: DEMO_MODE ? 'simulated_and_sandbox_only' : 'configured_environment',
@@ -697,13 +808,9 @@ async function startServer() {
     if (typeof openPositionsCount === 'number') watchdogState.openPositionsCount = openPositionsCount;
     if (typeof armed === 'boolean') {
       watchdogState.armed = armed;
-      durableState.watchdogArmed = armed;
-      saveDurableState(durableState);
     }
     if (typeof graceSec === 'number' && graceSec >= 3 && graceSec <= 60) {
       watchdogState.graceSec = graceSec;
-      durableState.watchdogGraceSec = graceSec;
-      saveDurableState(durableState);
     }
     res.json({
       ok: true,
@@ -719,14 +826,14 @@ async function startServer() {
     res.json({
       ...watchdogState,
       ageMs: Date.now() - watchdogState.lastHeartbeatMs,
-      events: durableState.watchdogEvents,
+      events: watchdogEvents,
       latency: getLatencyReport(),
     });
   });
 
   app.post('/api/watchdog/test-flatten', async (_req, res) => {
     const out = await executeServerWatchdogFlatten('Manual server watchdog fail-safe self-test executed.');
-    res.json({ ok: true, ...out, events: durableState.watchdogEvents });
+    res.json({ ok: true, ...out, events: watchdogEvents });
   });
 
   // Live Economic Calendar Feed (#23)
@@ -2028,8 +2135,8 @@ async function startServer() {
   app.get('/api/cloud-enforcer/status', (_req, res) => {
     res.json({
       ok: true,
-      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
-      desktopTerminalConnected: durableState.desktopTerminalConnected,
+      cloudEnforcerEnabled: cloudRuntime.enabled,
+      desktopTerminalConnected: cloudRuntime.desktopTerminalConnected,
       watchdogArmed: watchdogState.armed,
       watchdogGraceSec: watchdogState.graceSec,
       watchdogAgeMs: Date.now() - watchdogState.lastHeartbeatMs,
@@ -2037,10 +2144,10 @@ async function startServer() {
       brokerTransport: brokerSession.transport,
       boundAccountsCount: accountBindings.size,
       syncedAccountsCount: syncedCloudAccounts.size,
-      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
-      lastSweepAt: durableState.cloudEnforcerLastSweepAt,
+      ticksEvaluated: cloudRuntime.ticksEvaluated,
+      lastSweepAt: cloudRuntime.lastSweepAt,
       lastMarketPrice: marketState.price,
-      events: durableState.cloudEnforcerEvents,
+      events: cloudRuntime.events,
     });
   });
 
@@ -2063,8 +2170,7 @@ async function startServer() {
       cloudEnforcerEnabled?: boolean;
     };
     if (typeof cloudEnforcerEnabled === 'boolean') {
-      durableState.cloudEnforcerEnabled = cloudEnforcerEnabled;
-      saveDurableState(durableState);
+      cloudRuntime.enabled = cloudEnforcerEnabled;
     }
     if (Array.isArray(accounts)) {
       syncedCloudAccounts.clear();
@@ -2093,7 +2199,7 @@ async function startServer() {
     res.json({
       ok: true,
       syncedAccountsCount: syncedCloudAccounts.size,
-      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
+      cloudEnforcerEnabled: cloudRuntime.enabled,
     });
   });
 
@@ -2102,8 +2208,8 @@ async function startServer() {
       terminalName?: string;
       connected?: boolean;
     };
-    const nextConnected = typeof connected === 'boolean' ? connected : !durableState.desktopTerminalConnected;
-    durableState.desktopTerminalConnected = nextConnected;
+    const nextConnected = typeof connected === 'boolean' ? connected : !cloudRuntime.desktopTerminalConnected;
+    cloudRuntime.desktopTerminalConnected = nextConnected;
 
     const events = await runCloudIndependentRiskSweep(true);
     const label = !nextConnected ? `Desktop Terminal Closed (${terminalName})` : `Desktop Terminal Reconnected (${terminalName})`;
@@ -2121,7 +2227,7 @@ async function startServer() {
       savedUsd: !nextConnected ? 250 : 0,
       terminalWasOffline: !nextConnected,
     };
-    durableState.cloudEnforcerEvents = [ev, ...durableState.cloudEnforcerEvents].slice(0, 40);
+    cloudRuntime.events = [ev, ...cloudRuntime.events].slice(0, 40);
     appendServerAuditEntry({
       category: 'cloud_enforcer',
       outcome: !nextConnected ? 'saved' : 'info',
@@ -2133,10 +2239,10 @@ async function startServer() {
     saveDurableState(durableState);
     res.json({
       ok: true,
-      desktopTerminalConnected: durableState.desktopTerminalConnected,
-      cloudEnforcerEnabled: durableState.cloudEnforcerEnabled,
-      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
-      events: durableState.cloudEnforcerEvents,
+      desktopTerminalConnected: cloudRuntime.desktopTerminalConnected,
+      cloudEnforcerEnabled: cloudRuntime.enabled,
+      ticksEvaluated: cloudRuntime.ticksEvaluated,
+      events: cloudRuntime.events,
       sweepResults: events,
     });
   });
@@ -2145,9 +2251,9 @@ async function startServer() {
     const events = await runCloudIndependentRiskSweep(true);
     res.json({
       ok: true,
-      ticksEvaluated: durableState.cloudEnforcerTicksEvaluated,
-      lastSweepAt: durableState.cloudEnforcerLastSweepAt,
-      events: durableState.cloudEnforcerEvents,
+      ticksEvaluated: cloudRuntime.ticksEvaluated,
+      lastSweepAt: cloudRuntime.lastSweepAt,
+      events: cloudRuntime.events,
       triggeredCount: events.length,
     });
   });
@@ -2391,7 +2497,7 @@ async function startServer() {
       watchdog: {
         ...watchdogState,
         ageMs: Date.now() - watchdogState.lastHeartbeatMs,
-        events: durableState.watchdogEvents,
+        events: watchdogEvents,
       },
       latency: getLatencyReport(),
     });
@@ -2698,7 +2804,7 @@ async function startServer() {
       watchdogArmed: watchdogState.armed,
       watchdogGraceSec: watchdogState.graceSec,
       watchdogAgeMs: Date.now() - watchdogState.lastHeartbeatMs,
-      watchdogEventsCount: durableState.watchdogEvents.length,
+      watchdogEventsCount: watchdogEvents.length,
       activeBrokerMode: brokerSession.mode,
       activeBrokerTransport: brokerSession.transport,
       boundAccountsCount: accountBindings.size,
@@ -2789,7 +2895,9 @@ async function startServer() {
       : 0;
     const intervalMs = (durableState.agentTeam.autopilotIntervalMin || 15) * 60_000;
     if (Date.now() - lastMs >= intervalMs) {
-      void runOvernightAutopilotTick(false);
+      tenantRuntimes.run(LEGACY_RUNTIME_OWNER, () => {
+        void runOvernightAutopilotTick(false);
+      });
     }
   }, 30_000);
   autopilotLoop.unref();
@@ -3594,6 +3702,11 @@ async function startServer() {
       process.exit(1);
     }, 10_000);
     deadline.unref();
+    for (const response of sseClients) response.end();
+    for (const [, runtime] of tenantRuntimes.entries()) {
+      for (const response of runtime.eventClients) response.end();
+      runtime.eventClients.clear();
+    }
     httpServer.close((error) => {
       clearTimeout(deadline);
       if (error) {

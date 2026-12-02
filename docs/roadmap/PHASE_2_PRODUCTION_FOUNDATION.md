@@ -90,6 +90,17 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Keep full simulated-state mutation available only when the server is explicitly in Demo Mode.
 - [x] Test opens, closes, reversals, risk locking, replay identity, and production mutation restrictions.
 
+### Milestone 9: Tenant Runtime Isolation
+
+- [x] Partition primary broker sessions, credentials, adapter instances, and idempotency sets by verified user.
+- [x] Partition per-account broker bindings and simulated positions by verified user.
+- [x] Partition watchdog state, cloud-account snapshots, counters, and enforcement events by verified user.
+- [x] Execute scheduled watchdog and cloud sweeps inside an explicit tenant context.
+- [x] Move tenant safety events off the public market stream and onto an authenticated owner-scoped stream.
+- [x] Bound registry growth, lazily allocate protocol adapters, and evict only inactive tenant runtimes.
+- [x] Close tenant event streams during graceful shutdown.
+- [x] Test concurrent context isolation, missing-context failure, capacity limits, and safe idle cleanup.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
