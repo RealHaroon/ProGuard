@@ -76,3 +76,4 @@ The Phase 2 server boundary is documented in [Paper-Order Authority](./docs/arch
 Fill-driven production balances, positions, and risk status are documented in [Account Financial Authority](./docs/architecture/PHASE_2_ACCOUNT_FINANCIAL_AUTHORITY.md).
 Process-local broker, watchdog, cloud-enforcer, and private event state is partitioned as described in [Tenant Runtime Isolation](./docs/architecture/PHASE_2_TENANT_RUNTIME_ISOLATION.md).
 Firestore snapshots, encrypted recovery metadata, and distributed safety-worker leases are described in [Durable Runtime Coordination](./docs/architecture/PHASE_2_DURABLE_RUNTIME_COORDINATION.md).
+Owner-scoped template catalogs, account bindings, and session locks are described in [Tenant Risk-Policy Authority](./docs/architecture/PHASE_2_TENANT_RISK_POLICY.md).

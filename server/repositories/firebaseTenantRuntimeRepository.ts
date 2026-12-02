@@ -40,6 +40,12 @@ export interface DurableTenantRuntimeSnapshot {
     events: unknown[];
     accounts: unknown[];
   };
+  riskPolicy?: {
+    templates: unknown[];
+    bindings: Record<string, unknown>;
+    sessionLockStarted: boolean;
+    sessionStartMs: number;
+  };
   updatedAt: string;
 }
 
@@ -95,6 +101,17 @@ export class FirebaseTenantRuntimeRepository {
       || value.cloud.events.length > 100
       || !Array.isArray(value.cloud.accounts)
       || value.cloud.accounts.length > 1_000
+      || (value.riskPolicy !== undefined && (
+        !Array.isArray(value.riskPolicy.templates)
+        || value.riskPolicy.templates.length > 200
+        || !value.riskPolicy.bindings
+        || typeof value.riskPolicy.bindings !== 'object'
+        || Array.isArray(value.riskPolicy.bindings)
+        || Object.keys(value.riskPolicy.bindings).length > 1_000
+        || typeof value.riskPolicy.sessionLockStarted !== 'boolean'
+        || !Number.isSafeInteger(value.riskPolicy.sessionStartMs)
+        || value.riskPolicy.sessionStartMs < 0
+      ))
       || typeof value.updatedAt !== 'string'
       || !Number.isFinite(Date.parse(value.updatedAt))
     ) {

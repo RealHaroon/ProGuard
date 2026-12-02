@@ -1,10 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import {
-  AccountTemplateBinding,
-  PREBUILT_RISK_TEMPLATES,
-  RiskTemplate,
-} from '../src/engine/riskTemplates.ts';
 import type {
   DailySessionRitualRecord,
   ImmutableAuditEntry,
@@ -187,10 +182,6 @@ export interface DurableAppState {
   mentorCohort: PersistedMentorMember[];
   agentTeam: PersistedAgentTeamState;
   newsAgents: PersistedNewsAgentsState;
-  riskTemplates: RiskTemplate[];
-  accountTemplateBindings: Record<string, AccountTemplateBinding>;
-  sessionLockStarted: boolean;
-  sessionStartMs: number;
   immutableAuditLog: ImmutableAuditEntry[];
   immutableAuditHeadHash: string;
   cloudEnforcerEnabled: boolean;
@@ -349,10 +340,6 @@ export function loadDurableState(): DurableAppState {
       items: [],
       customQueries: [],
     },
-    riskTemplates: [...PREBUILT_RISK_TEMPLATES],
-    accountTemplateBindings: {},
-    sessionLockStarted: false,
-    sessionStartMs: Date.now(),
     immutableAuditLog: [],
     immutableAuditHeadHash: '0'.repeat(64),
     cloudEnforcerEnabled: true,
@@ -415,16 +402,6 @@ export function loadDurableState(): DurableAppState {
         items: Array.isArray(parsed.newsAgents?.items) ? parsed.newsAgents.items : [],
         customQueries: Array.isArray(parsed.newsAgents?.customQueries) ? parsed.newsAgents.customQueries : [],
       },
-      riskTemplates:
-        Array.isArray(parsed.riskTemplates) && parsed.riskTemplates.length > 0
-          ? parsed.riskTemplates
-          : [...PREBUILT_RISK_TEMPLATES],
-      accountTemplateBindings: parsed.accountTemplateBindings || {},
-      sessionLockStarted: Boolean(parsed.sessionLockStarted),
-      sessionStartMs:
-        typeof parsed.sessionStartMs === 'number' && Number.isFinite(parsed.sessionStartMs)
-          ? parsed.sessionStartMs
-          : defaults.sessionStartMs,
       immutableAuditLog: Array.isArray(parsed.immutableAuditLog) ? parsed.immutableAuditLog : [],
       immutableAuditHeadHash:
         typeof parsed.immutableAuditHeadHash === 'string' && parsed.immutableAuditHeadHash.length === 64

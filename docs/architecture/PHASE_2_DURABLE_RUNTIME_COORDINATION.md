@@ -2,7 +2,7 @@
 
 ## Durable Snapshot
 
-Each authenticated tenant can now checkpoint its watchdog configuration and events, cloud-enforcer configuration and account snapshots, and broker recovery metadata to `users/{uid}/runtime/tenant`. Snapshots use optimistic versions so concurrent server instances detect conflicting writes instead of silently overwriting one another.
+Each authenticated tenant can now checkpoint its watchdog configuration and events, cloud-enforcer configuration and account snapshots, risk-template policy, and broker recovery metadata to `users/{uid}/runtime/tenant`. Snapshots use optimistic versions so concurrent server instances detect conflicting writes instead of silently overwriting one another.
 
 Runtime routes hydrate the snapshot before handling a request. Successful mutations checkpoint after the response, scheduled safety work checkpoints at a bounded interval, and graceful shutdown attempts a final flush. Browser clients cannot read or write runtime snapshots or leases under Firestore rules.
 
@@ -18,4 +18,4 @@ Before running watchdog or cloud-enforcer work, a server instance acquires or re
 
 ## Remaining Migration
 
-The tenant safety path no longer depends on `.proguard-server-state.json`, but other legacy features still do. Broker reconnection is intentionally manual, snapshot conflicts currently require a later retry, and production should eventually move encryption from an environment-managed key to a cloud KMS envelope-key workflow.
+The tenant safety and risk-policy paths no longer depend on `.proguard-server-state.json`, but other legacy features still do. Broker reconnection is intentionally manual, snapshot conflicts currently require a later retry, and production should eventually move encryption from an environment-managed key to a cloud KMS envelope-key workflow.

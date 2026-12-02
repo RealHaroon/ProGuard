@@ -926,7 +926,7 @@ function ProGuardApp() {
     });
     void syncLiveCalendar(false);
     void fetchImmutableAuditLog();
-    apiFetch('/api/risk-templates')
+    apiFetch('/api/v2/risk-templates')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.ok) {
@@ -1810,7 +1810,7 @@ function ProGuardApp() {
   const handleToggleTemplateSessionLock = useCallback(
     async (locked: boolean, resetWindow = false) => {
       try {
-        const resp = await apiFetch('/api/risk-templates/session-state', {
+        const resp = await apiFetch('/api/v2/risk-templates/session-state', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ locked, resetWindow }),
@@ -1836,7 +1836,7 @@ function ProGuardApp() {
     async (tpl: RiskTemplate): Promise<{ ok: boolean; error?: string }> => {
       try {
         const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
-        const resp = await apiFetch('/api/risk-templates/save', {
+        const resp = await apiFetch('/api/v2/risk-templates/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ template: tpl, activeAccountIds: activeIds }),
@@ -1860,7 +1860,7 @@ function ProGuardApp() {
   const handleDeleteRiskTemplate = useCallback(
     async (templateId: string): Promise<{ ok: boolean; error?: string }> => {
       try {
-        const resp = await apiFetch(`/api/risk-templates/${encodeURIComponent(templateId)}`, {
+        const resp = await apiFetch(`/api/v2/risk-templates/${encodeURIComponent(templateId)}`, {
           method: 'DELETE',
         });
         const data = await resp.json();
@@ -1888,7 +1888,7 @@ function ProGuardApp() {
       if (!tpl) return { ok: false, applied: 0, blocked: accountIds.length, message: 'Template not found.' };
       const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
       try {
-        const resp = await apiFetch('/api/risk-templates/apply', {
+        const resp = await apiFetch('/api/v2/risk-templates/apply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ templateId, accountIds, activeAccountIds: activeIds }),
@@ -1941,7 +1941,7 @@ function ProGuardApp() {
     async (accountIds: string[]): Promise<{ ok: boolean; message?: string }> => {
       const activeIds = accountsRef.current.filter((a) => a.position !== 0).map((a) => a.id);
       try {
-        const resp = await apiFetch('/api/risk-templates/unapply', {
+        const resp = await apiFetch('/api/v2/risk-templates/unapply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accountIds, activeAccountIds: activeIds }),

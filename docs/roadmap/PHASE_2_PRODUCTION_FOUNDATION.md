@@ -113,6 +113,17 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Deny browser access to runtime snapshots and lease documents.
 - [x] Test snapshot isolation, optimistic conflicts, lease exclusion, renewal, and expiry takeover.
 
+### Milestone 11: Tenant Risk-Policy Authority
+
+- [x] Move risk-template catalogs, account bindings, and session locks into owner-scoped runtime snapshots.
+- [x] Expose risk-template operations only through authenticated multi-user `/api/v2` endpoints.
+- [x] Restore each tenant's risk policy before serving reads or mutations.
+- [x] Make the cloud enforcer resolve limits from the active tenant's template bindings.
+- [x] Validate identifiers, monetary limits, trading windows, symbols, and collection sizes at the server boundary.
+- [x] Preserve preset defaults for new tenants while preventing cross-user policy sharing.
+- [x] Keep direct browser access to the containing runtime snapshot denied by Firestore rules.
+- [x] Test persisted policy recovery, owner isolation, invalid snapshots, and runtime-route selection.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

@@ -31,7 +31,11 @@ import {
 } from './server/aiAgentTeam.ts';
 import { callGeminiWithRetry, extractGeminiErrorInfo, generateContentWithFallback } from './server/geminiUtils.ts';
 import { formatDateTime12h, formatTime12h } from './src/engine/timeFormat.ts';
-import { RiskTemplate } from './src/engine/riskTemplates.ts';
+import {
+  PREBUILT_RISK_TEMPLATES,
+  type AccountTemplateBinding,
+  type RiskTemplate,
+} from './src/engine/riskTemplates.ts';
 import type {
   DailySessionRitualRecord,
   ImmutableAuditCategory,
@@ -381,6 +385,12 @@ interface TenantRuntime {
     events: PersistedCloudEnforcerEvent[];
     sweepInFlight: boolean;
   };
+  riskPolicy: {
+    templates: RiskTemplate[];
+    bindings: Record<string, AccountTemplateBinding>;
+    sessionLockStarted: boolean;
+    sessionStartMs: number;
+  };
   eventClients: Set<express.Response>;
 }
 
@@ -447,6 +457,12 @@ const tenantRuntimes = new TenantRuntimeRegistry<TenantRuntime>((ownerUid) => ({
     events: [],
     sweepInFlight: false,
   },
+  riskPolicy: {
+    templates: structuredClone(PREBUILT_RISK_TEMPLATES),
+    bindings: {},
+    sessionLockStarted: false,
+    sessionStartMs: Date.now(),
+  },
   eventClients: new Set(),
 }));
 
@@ -466,6 +482,15 @@ const rithmicAdapter = createScopedProxy(tenantRuntimes, (runtime) => (
 const syncedCloudAccounts = createScopedProxy(tenantRuntimes, (runtime) => runtime.syncedCloudAccounts);
 const cloudRuntime = createScopedProxy(tenantRuntimes, (runtime) => runtime.cloud);
 const tenantEventClients = createScopedProxy(tenantRuntimes, (runtime) => runtime.eventClients);
+const riskTemplates = createScopedProxy(tenantRuntimes, (runtime) => runtime.riskPolicy.templates);
+const accountTemplateBindings = createScopedProxy(tenantRuntimes, (runtime) => runtime.riskPolicy.bindings);
+const riskSession = createScopedProxy(tenantRuntimes, (runtime) => runtime.riskPolicy);
+
+function validRiskAccountId(value: unknown): boolean {
+  const accountId = String(value);
+  return /^[A-Za-z0-9_-]{1,128}$/.test(accountId)
+    && !['__proto__', 'prototype', 'constructor'].includes(accountId);
+}
 
 let tenantRuntimeRepositoryPromise: Promise<FirebaseTenantRuntimeRepository> | null = null;
 const tenantRuntimeHydrations = new Map<string, Promise<void>>();
@@ -531,6 +556,12 @@ function applyDurableTenantRuntime(runtime: TenantRuntime, snapshot: DurableTena
       runtime.syncedCloudAccounts.set(account.id, structuredClone(account));
     }
   }
+  if (snapshot.riskPolicy) {
+    runtime.riskPolicy.templates = structuredClone(snapshot.riskPolicy.templates) as RiskTemplate[];
+    runtime.riskPolicy.bindings = structuredClone(snapshot.riskPolicy.bindings) as Record<string, AccountTemplateBinding>;
+    runtime.riskPolicy.sessionLockStarted = Boolean(snapshot.riskPolicy.sessionLockStarted);
+    runtime.riskPolicy.sessionStartMs = Number(snapshot.riskPolicy.sessionStartMs) || Date.now();
+  }
   // Network connections cannot survive a restart. Keep recovery metadata but fail closed.
   runtime.brokerSession.mode = 'Simulated';
   runtime.brokerSession.transport = !readableRecovery || snapshot.brokerRecovery.mode === 'Simulated'
@@ -584,6 +615,12 @@ function durableTenantRuntimeSnapshot(runtime: TenantRuntime): Omit<DurableTenan
       lastSweepAt: runtime.cloud.lastSweepAt,
       events: structuredClone(runtime.cloud.events),
       accounts: [...runtime.syncedCloudAccounts.values()].map((account) => structuredClone(account)),
+    },
+    riskPolicy: {
+      templates: structuredClone(runtime.riskPolicy.templates),
+      bindings: structuredClone(runtime.riskPolicy.bindings),
+      sessionLockStarted: runtime.riskPolicy.sessionLockStarted,
+      sessionStartMs: runtime.riskPolicy.sessionStartMs,
     },
     updatedAt: new Date().toISOString(),
   };
@@ -807,8 +844,8 @@ async function performCloudIndependentRiskSweep(manualTrigger: boolean): Promise
     const ddUsed = Math.max(0, acct.peakEquity - equity) / Math.max(1, acct.maxDrawdown);
     const worst = Math.max(dailyUsed, ddUsed);
 
-    const binding = durableState.accountTemplateBindings[acct.id];
-    const tpl = binding ? durableState.riskTemplates.find((t) => t.id === binding.templateId) : undefined;
+    const binding = accountTemplateBindings[acct.id];
+    const tpl = binding ? riskTemplates.find((t) => t.id === binding.templateId) : undefined;
     const hitPerPosSl =
       tpl?.perPositionLossLimitUsd && tpl.perPositionLossLimitUsd > 0 && floatPnl <= -tpl.perPositionLossLimitUsd;
     const hitLimit = worst >= (acct.safetyPct || 0.85);
@@ -2040,33 +2077,38 @@ async function startServer() {
   });
 
   // Reusable Risk Templates & Multi-Account Bindings (with Mid-Session Lock Enforcement)
-  app.get('/api/risk-templates', (_req, res) => {
+  app.get('/api/v2/risk-templates', (_req, res) => {
     res.json({
       ok: true,
-      templates: durableState.riskTemplates,
-      bindings: durableState.accountTemplateBindings,
-      sessionLockStarted: durableState.sessionLockStarted,
-      sessionStartMs: durableState.sessionStartMs,
+      templates: riskTemplates,
+      bindings: accountTemplateBindings,
+      sessionLockStarted: riskSession.sessionLockStarted,
+      sessionStartMs: riskSession.sessionStartMs,
     });
   });
 
-  app.post('/api/risk-templates/save', (req, res) => {
+  app.post('/api/v2/risk-templates/save', (req, res) => {
     const { template, activeAccountIds } = (req.body || {}) as {
       template?: RiskTemplate;
       activeAccountIds?: string[];
     };
-    if (!template || !template.name || !template.id) {
+    if (
+      !template
+      || !String(template.name || '').trim()
+      || typeof template.id !== 'string'
+      || !/^[A-Za-z0-9_-]{1,80}$/.test(template.id)
+    ) {
       return res.status(400).json({ ok: false, error: 'Valid template with id and name is required.' });
     }
-    const existing = durableState.riskTemplates.find((t) => t.id === template.id);
+    const existing = riskTemplates.find((t) => t.id === template.id);
     if (existing && existing.lockWhenTradingStarts) {
       const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
-      const boundIds = Object.values(durableState.accountTemplateBindings)
+      const boundIds = Object.values(accountTemplateBindings)
         .filter((b) => b.templateId === existing.id)
         .map((b) => b.accountId);
       const lockedOnBound =
         boundIds.length > 0 &&
-        (durableState.sessionLockStarted || boundIds.some((id) => activeSet.has(id)));
+        (riskSession.sessionLockStarted || boundIds.some((id) => activeSet.has(id)));
       if (lockedOnBound) {
         appendServerAuditEntry({
           category: 'blocked_override',
@@ -2083,46 +2125,52 @@ async function startServer() {
       }
     }
 
+    const boundedOptionalUsd = (value: unknown): number | null => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.min(100_000_000, parsed) : null;
+    };
     const sanitized: RiskTemplate = {
-      ...template,
       id: String(template.id).trim(),
       name: String(template.name).trim().slice(0, 80),
       description: String(template.description || '').trim().slice(0, 240),
-      dailyLossLimitUsd: Math.max(50, Number(template.dailyLossLimitUsd) || 500),
-      sessionLossLimitUsd: Math.max(50, Number(template.sessionLossLimitUsd) || 400),
-      dailyProfitTargetUsd:
-        template.dailyProfitTargetUsd && Number(template.dailyProfitTargetUsd) > 0
-          ? Number(template.dailyProfitTargetUsd)
-          : null,
-      perPositionLossLimitUsd:
-        template.perPositionLossLimitUsd && Number(template.perPositionLossLimitUsd) > 0
-          ? Number(template.perPositionLossLimitUsd)
-          : null,
-      perPositionProfitTargetUsd:
-        template.perPositionProfitTargetUsd && Number(template.perPositionProfitTargetUsd) > 0
-          ? Number(template.perPositionProfitTargetUsd)
-          : null,
-      maxTradesPerDay: Math.max(1, Math.round(Number(template.maxTradesPerDay) || 5)),
-      maxContractsPerPosition: Math.max(1, Math.round(Number(template.maxContractsPerPosition) || 1)),
-      maxConsecutiveLosses: Math.max(1, Math.round(Number(template.maxConsecutiveLosses) || 2)),
-      cooldownMinutes: Math.max(1, Math.round(Number(template.cooldownMinutes) || 15)),
+      dailyLossLimitUsd: Math.min(100_000_000, Math.max(50, Number(template.dailyLossLimitUsd) || 500)),
+      sessionLossLimitUsd: Math.min(100_000_000, Math.max(50, Number(template.sessionLossLimitUsd) || 400)),
+      dailyProfitTargetUsd: boundedOptionalUsd(template.dailyProfitTargetUsd),
+      perPositionLossLimitUsd: boundedOptionalUsd(template.perPositionLossLimitUsd),
+      perPositionProfitTargetUsd: boundedOptionalUsd(template.perPositionProfitTargetUsd),
+      maxTradesPerDay: Math.min(1_000, Math.max(1, Math.round(Number(template.maxTradesPerDay) || 5))),
+      maxContractsPerPosition: Math.min(100, Math.max(1, Math.round(Number(template.maxContractsPerPosition) || 1))),
+      maxConsecutiveLosses: Math.min(100, Math.max(1, Math.round(Number(template.maxConsecutiveLosses) || 2))),
+      cooldownMinutes: Math.min(1_440, Math.max(1, Math.round(Number(template.cooldownMinutes) || 15))),
       enforceTradingWindow: Boolean(template.enforceTradingWindow),
-      tradingWindowStartEt: String(template.tradingWindowStartEt || '09:30'),
-      tradingWindowEndEt: String(template.tradingWindowEndEt || '16:00'),
-      symbolPolicy: template.symbolPolicy || 'unrestricted',
+      tradingWindowStartEt: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(template.tradingWindowStartEt))
+        ? String(template.tradingWindowStartEt)
+        : '09:30',
+      tradingWindowEndEt: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(template.tradingWindowEndEt))
+        ? String(template.tradingWindowEndEt)
+        : '16:00',
+      symbolPolicy: ['unrestricted', 'micros_only', 'minis_only', 'custom'].includes(template.symbolPolicy)
+        ? template.symbolPolicy
+        : 'unrestricted',
       allowedSymbols: Array.isArray(template.allowedSymbols)
-        ? template.allowedSymbols.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        ? template.allowedSymbols.slice(0, 100)
+            .map((s) => String(s).trim().toUpperCase())
+            .filter((symbol) => /^[A-Z0-9._-]{1,16}$/.test(symbol))
         : [],
       preventMicroMiniMismatch: Boolean(template.preventMicroMiniMismatch),
       lockWhenTradingStarts: Boolean(template.lockWhenTradingStarts),
+      isPreset: Boolean(existing?.isPreset),
       updatedAt: new Date().toISOString().slice(0, 19) + 'Z',
     };
 
-    const idx = durableState.riskTemplates.findIndex((t) => t.id === sanitized.id);
+    const idx = riskTemplates.findIndex((t) => t.id === sanitized.id);
+    if (idx < 0 && riskTemplates.length >= 200) {
+      return res.status(409).json({ ok: false, error: 'Risk template limit reached.' });
+    }
     if (idx >= 0) {
-      durableState.riskTemplates[idx] = sanitized;
+      riskTemplates[idx] = sanitized;
     } else {
-      durableState.riskTemplates.unshift(sanitized);
+      riskTemplates.unshift(sanitized);
     }
     appendServerAuditEntry({
       category: 'template_lock',
@@ -2131,18 +2179,20 @@ async function startServer() {
       reason: `Saved "${sanitized.name}" (Daily $${sanitized.dailyLossLimitUsd} · Session $${sanitized.sessionLossLimitUsd} · Max ${sanitized.maxContractsPerPosition}c · ${sanitized.symbolPolicy}).`,
       source: 'cloud_enforcer',
     });
-    saveDurableState(durableState);
-    res.json({ ok: true, template: sanitized, templates: durableState.riskTemplates });
+    res.json({ ok: true, template: sanitized, templates: riskTemplates });
   });
 
-  app.delete('/api/risk-templates/:id', (req, res) => {
+  app.delete('/api/v2/risk-templates/:id', (req, res) => {
     const id = req.params.id;
-    const existing = durableState.riskTemplates.find((t) => t.id === id);
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+      return res.status(400).json({ ok: false, error: 'Invalid template ID.' });
+    }
+    const existing = riskTemplates.find((t) => t.id === id);
     if (!existing) return res.status(404).json({ ok: false, error: 'Template not found.' });
-    const boundIds = Object.values(durableState.accountTemplateBindings)
+    const boundIds = Object.values(accountTemplateBindings)
       .filter((b) => b.templateId === id)
       .map((b) => b.accountId);
-    if (existing.lockWhenTradingStarts && boundIds.length > 0 && durableState.sessionLockStarted) {
+    if (existing.lockWhenTradingStarts && boundIds.length > 0 && riskSession.sessionLockStarted) {
       appendServerAuditEntry({
         category: 'blocked_override',
         outcome: 'saved',
@@ -2156,28 +2206,38 @@ async function startServer() {
         error: `Cannot delete "${existing.name}" while bound to active session accounts.`,
       });
     }
-    durableState.riskTemplates = durableState.riskTemplates.filter((t) => t.id !== id);
+    riskSession.templates = riskTemplates.filter((t) => t.id !== id);
     for (const acctId of boundIds) {
-      delete durableState.accountTemplateBindings[acctId];
+      delete accountTemplateBindings[acctId];
     }
-    saveDurableState(durableState);
     res.json({
       ok: true,
-      templates: durableState.riskTemplates,
-      bindings: durableState.accountTemplateBindings,
+      templates: riskSession.templates,
+      bindings: accountTemplateBindings,
     });
   });
 
-  app.post('/api/risk-templates/apply', (req, res) => {
+  app.post('/api/v2/risk-templates/apply', (req, res) => {
     const { templateId, accountIds, activeAccountIds } = (req.body || {}) as {
       templateId?: string;
       accountIds?: string[];
       activeAccountIds?: string[];
     };
-    const tpl = durableState.riskTemplates.find((t) => t.id === templateId);
+    if (typeof templateId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(templateId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid template ID.' });
+    }
+    const tpl = riskTemplates.find((t) => t.id === templateId);
     if (!tpl) return res.status(404).json({ ok: false, error: 'Risk template not found.' });
-    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+    if (!Array.isArray(accountIds) || accountIds.length === 0 || accountIds.length > 100) {
       return res.status(400).json({ ok: false, error: 'Select at least 1 target account.' });
+    }
+    if (accountIds.some((id) => !validRiskAccountId(id))) {
+      return res.status(400).json({ ok: false, error: 'One or more account IDs are invalid.' });
+    }
+    const uniqueAccountIds = [...new Set(accountIds.map(String))];
+    const newBindingCount = uniqueAccountIds.filter((id) => !accountTemplateBindings[id]).length;
+    if (Object.keys(accountTemplateBindings).length + newBindingCount > 1_000) {
+      return res.status(409).json({ ok: false, error: 'Risk-template account binding limit reached.' });
     }
 
     const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
@@ -2187,18 +2247,18 @@ async function startServer() {
 
     for (const rawId of accountIds) {
       const acctId = String(rawId);
-      const currentBinding = durableState.accountTemplateBindings[acctId];
+      const currentBinding = accountTemplateBindings[acctId];
       const currentTpl = currentBinding
-        ? durableState.riskTemplates.find((t) => t.id === currentBinding.templateId)
+        ? riskTemplates.find((t) => t.id === currentBinding.templateId)
         : undefined;
       const acctLocked =
         Boolean(currentTpl?.lockWhenTradingStarts) &&
-        (durableState.sessionLockStarted || activeSet.has(acctId));
+        (riskSession.sessionLockStarted || activeSet.has(acctId));
       if (acctLocked) {
         blockedAccountIds.push(acctId);
         continue;
       }
-      durableState.accountTemplateBindings[acctId] = {
+      accountTemplateBindings[acctId] = {
         accountId: acctId,
         templateId: tpl.id,
         appliedAt: nowIso,
@@ -2226,55 +2286,57 @@ async function startServer() {
       });
     }
 
-    saveDurableState(durableState);
     res.json({
       ok: true,
       appliedAccountIds,
       blockedAccountIds,
-      bindings: durableState.accountTemplateBindings,
+      bindings: accountTemplateBindings,
     });
   });
 
-  app.post('/api/risk-templates/unapply', (req, res) => {
+  app.post('/api/v2/risk-templates/unapply', (req, res) => {
     const { accountIds, activeAccountIds } = (req.body || {}) as {
       accountIds?: string[];
       activeAccountIds?: string[];
     };
+    if (!Array.isArray(accountIds) || accountIds.length > 100
+      || accountIds.some((id) => !validRiskAccountId(id))) {
+      return res.status(400).json({ ok: false, error: 'Account IDs are invalid.' });
+    }
     const activeSet = new Set(Array.isArray(activeAccountIds) ? activeAccountIds : []);
     const removedAccountIds: string[] = [];
     const blockedAccountIds: string[] = [];
 
     for (const rawId of Array.isArray(accountIds) ? accountIds : []) {
       const acctId = String(rawId);
-      const currentBinding = durableState.accountTemplateBindings[acctId];
+      const currentBinding = accountTemplateBindings[acctId];
       const currentTpl = currentBinding
-        ? durableState.riskTemplates.find((t) => t.id === currentBinding.templateId)
+        ? riskTemplates.find((t) => t.id === currentBinding.templateId)
         : undefined;
       const acctLocked =
         Boolean(currentTpl?.lockWhenTradingStarts) &&
-        (durableState.sessionLockStarted || activeSet.has(acctId));
+        (riskSession.sessionLockStarted || activeSet.has(acctId));
       if (acctLocked) {
         blockedAccountIds.push(acctId);
         continue;
       }
-      delete durableState.accountTemplateBindings[acctId];
+      delete accountTemplateBindings[acctId];
       removedAccountIds.push(acctId);
     }
 
-    saveDurableState(durableState);
     res.json({
       ok: true,
       removedAccountIds,
       blockedAccountIds,
-      bindings: durableState.accountTemplateBindings,
+      bindings: accountTemplateBindings,
     });
   });
 
-  app.post('/api/risk-templates/session-state', (req, res) => {
+  app.post('/api/v2/risk-templates/session-state', (req, res) => {
     const { locked, resetWindow } = (req.body || {}) as { locked?: boolean; resetWindow?: boolean };
-    durableState.sessionLockStarted = Boolean(locked);
+    riskSession.sessionLockStarted = Boolean(locked);
     if (resetWindow || !locked) {
-      durableState.sessionStartMs = Date.now();
+      riskSession.sessionStartMs = Date.now();
     }
     appendServerAuditEntry({
       category: locked ? 'template_lock' : 'session',
@@ -2285,11 +2347,10 @@ async function startServer() {
         : 'Trading session reset cleanly; risk templates unlocked for reconfiguration.',
       source: 'cloud_enforcer',
     });
-    saveDurableState(durableState);
     res.json({
       ok: true,
-      sessionLockStarted: durableState.sessionLockStarted,
-      sessionStartMs: durableState.sessionStartMs,
+      sessionLockStarted: riskSession.sessionLockStarted,
+      sessionStartMs: riskSession.sessionStartMs,
     });
   });
 

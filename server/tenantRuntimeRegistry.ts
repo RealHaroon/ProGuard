@@ -5,7 +5,9 @@ function validOwnerKey(value: string): boolean {
 }
 
 export function requiresTenantRuntime(path: string): boolean {
-  return !path.startsWith('/v2/') || /^\/v2\/runtime\/events\/?$/.test(path);
+  return !path.startsWith('/v2/')
+    || /^\/v2\/runtime\/events\/?$/.test(path)
+    || /^\/v2\/risk-templates(?:\/|$)/.test(path);
 }
 
 export class TenantRuntimeRegistry<T extends object> {
