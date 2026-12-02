@@ -3,6 +3,10 @@ import { applyPaperOrderEvent, type PaperOrder, type PaperOrderEvent } from '../
 import { createPaperExecutionMessage } from '../domain/orderOutbox.ts';
 import { applyPaperFill, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
 import {
+  projectAccountFinancials,
+  type AccountFinancialSource,
+} from '../domain/accountFinancialProjection.ts';
+import {
   DuplicateOrderError,
   OrderVersionConflictError,
   type OrderRepository,
@@ -16,7 +20,7 @@ interface FirestoreSnapshot {
 interface FirestoreTransaction {
   get(reference: unknown): Promise<FirestoreSnapshot>;
   create(reference: unknown, data: unknown): void;
-  set(reference: unknown, data: unknown): void;
+  set(reference: unknown, data: unknown, options?: unknown): void;
 }
 
 export interface AdminFirestoreLike {
@@ -79,6 +83,10 @@ export class FirebaseOrderRepository implements OrderRepository {
 
   private fillPath(ownerUid: string, fillId: string): string {
     return `users/${safeSegment(ownerUid, 'owner UID')}/paperFills/${idempotencyDocumentId(fillId)}`;
+  }
+
+  private accountPath(ownerUid: string, accountId: string): string {
+    return `users/${safeSegment(ownerUid, 'owner UID')}/accounts/${safeSegment(accountId, 'account ID')}`;
   }
 
   async create(order: PaperOrder): Promise<PaperOrder> {
@@ -162,12 +170,28 @@ export class FirebaseOrderRepository implements OrderRepository {
         && (event.filledQuantity ?? order.filledQuantity) > order.filledQuantity;
       let fillResult: ReturnType<typeof applyPaperFill> | null = null;
       let positionReference: ReturnType<AdminFirestoreLike['doc']> | null = null;
+      let accountReference: ReturnType<AdminFirestoreLike['doc']> | null = null;
+      let accountProjection: ReturnType<typeof projectAccountFinancials> | null = null;
       if (hasNewFill) {
         positionReference = this.firestore.doc(
           this.positionPath(event.ownerUid, order.accountId, order.symbol)
         );
-        const position = readPosition(await transaction.get(positionReference), event.ownerUid);
+        accountReference = this.firestore.doc(this.accountPath(event.ownerUid, order.accountId));
+        const [positionSnapshot, accountSnapshot] = await Promise.all([
+          transaction.get(positionReference),
+          transaction.get(accountReference),
+        ]);
+        const position = readPosition(positionSnapshot, event.ownerUid);
         fillResult = applyPaperFill(position, order, event);
+        const account = accountSnapshot.exists ? accountSnapshot.data() : null;
+        if (!account || account.ownerId !== event.ownerUid) throw new Error('Trading account not found.');
+        accountProjection = projectAccountFinancials(
+          account as unknown as AccountFinancialSource & {
+            financialVersion?: unknown;
+            lastPaperFillId?: unknown;
+          },
+          fillResult.fill
+        );
       }
       transaction.set(orderReference, updated);
       transaction.create(eventReference, { ...event, sequence: updated.version });
@@ -177,6 +201,9 @@ export class FirebaseOrderRepository implements OrderRepository {
           this.firestore.doc(this.fillPath(event.ownerUid, fillResult.fill.id)),
           fillResult.fill
         );
+        if (accountReference && accountProjection) {
+          transaction.set(accountReference, accountProjection, { merge: true });
+        }
       }
       if (event.type === 'RISK_APPROVED') {
         const message = createPaperExecutionMessage(updated, event.occurredAt);

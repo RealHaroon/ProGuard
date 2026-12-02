@@ -65,6 +65,7 @@ export class FirebaseAccountRepository {
       transaction.create(reference, {
         ownerId: ownerUid,
         ...input.document,
+        financialVersion: 0,
         createdAt: now,
         updatedAt: now,
       });
@@ -72,17 +73,41 @@ export class FirebaseAccountRepository {
     return accountApiView(input.id, input.document);
   }
 
-  async update(ownerUid: string, accountId: string, input: ValidatedAccountInput, now = new Date()) {
+  async update(
+    ownerUid: string,
+    accountId: string,
+    input: ValidatedAccountInput,
+    allowDemoFinancialState = false,
+    now = new Date()
+  ) {
     const reference = this.firestore.doc(`${this.collectionPath(ownerUid)}/${accountId}`);
-    await this.firestore.runTransaction(async (transaction) => {
+    return this.firestore.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(reference);
       const current = snapshot.exists ? snapshot.data() : null;
       if (!current || current.ownerId !== ownerUid || current.archivedAt) {
         throw new AccountNotFoundError('Trading account not found.');
       }
-      transaction.set(reference, { ...input.document, ownerId: ownerUid, updatedAt: now }, { merge: true });
+      const {
+        balance: _balance,
+        equity: _equity,
+        peakEquity: _peakEquity,
+        peakEodBalance: _peakEodBalance,
+        dayStartBalance: _dayStartBalance,
+        position: _position,
+        avgPrice: _avgPrice,
+        status: _status,
+        startBalance: _startBalance,
+        symbol,
+        pointValue,
+        ...configuration
+      } = input.document;
+      const instrument = current.position === 0 ? { symbol, pointValue } : {};
+      const patch = allowDemoFinancialState
+        ? input.document
+        : { ...configuration, ...instrument };
+      transaction.set(reference, { ...patch, ownerId: ownerUid, updatedAt: now }, { merge: true });
+      return accountApiView(accountId, { ...current, ...patch });
     });
-    return accountApiView(accountId, input.document);
   }
 
   async archive(ownerUid: string, accountId: string, now = new Date()): Promise<void> {

@@ -77,8 +77,21 @@ test('creates, lists, and updates accounts only inside the owner partition', asy
 
   const changed = validated();
   changed.document.accountName = 'Renamed Account';
+  changed.document.balance = 999_999;
+  changed.document.position = 4;
+  changed.document.status = 'emergency';
   await repository.update('owner-1', 'acct-1', changed);
-  assert.equal((await repository.list('owner-1'))[0].accountName, 'Renamed Account');
+  const productionAccount = (await repository.list('owner-1'))[0];
+  assert.equal(productionAccount.accountName, 'Renamed Account');
+  assert.equal(productionAccount.state.balance, 50_000);
+  assert.equal(productionAccount.position, 0);
+  assert.equal(productionAccount.status, 'protected');
+
+  await repository.update('owner-1', 'acct-1', changed, true);
+  const demoAccount = (await repository.list('owner-1'))[0];
+  assert.equal(demoAccount.state.balance, 999_999);
+  assert.equal(demoAccount.position, 4);
+  assert.equal(demoAccount.status, 'emergency');
   await assert.rejects(() => repository.update('owner-2', 'acct-1', changed), AccountNotFoundError);
 });
 

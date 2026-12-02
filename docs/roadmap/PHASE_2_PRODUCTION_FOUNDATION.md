@@ -79,6 +79,17 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Require flat positions before an account can be archived and retain archived records for auditability.
 - [x] Test validation, quota enforcement, duplicate IDs, owner partitioning, updates, and archive safety.
 
+### Milestone 8: Fill-Driven Account Financial State
+
+- [x] Project account balance, equity, peak equity, position, and average price from server fill events.
+- [x] Update the order, position, fill ledger, and account financial projection in one transaction.
+- [x] Convert realized points to account currency using the server-stored instrument point value.
+- [x] Version account financial projections and retain the last applied fill identity.
+- [x] Evaluate daily-loss and drawdown status during the fill transaction.
+- [x] Force production accounts to start flat and ignore browser-provided financial-state updates.
+- [x] Keep full simulated-state mutation available only when the server is explicitly in Demo Mode.
+- [x] Test opens, closes, reversals, risk locking, replay identity, and production mutation restrictions.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.
@@ -87,6 +98,7 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Reconcile orders and positions after retries, disconnects, and restarts.
 - [x] Use an outbox or queue so database state and execution requests cannot diverge silently.
 - [x] Generate audit and ledger events on the server.
+- [x] Derive persisted account financial state from durable server fill events.
 
 ## Accounts and Billing
 

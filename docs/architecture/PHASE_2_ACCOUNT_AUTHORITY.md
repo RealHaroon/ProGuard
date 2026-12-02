@@ -17,6 +17,6 @@ Creation validates identifiers, broker and instrument values, risk limits, contr
 
 Accounts are soft-deleted with `archivedAt` and `status: closed`. An account with a non-zero legacy position cannot be archived. Archived documents are excluded from API lists and browser workspace snapshots but remain available to server-side audit and recovery work.
 
-## Current Limitation
+## Financial-State Boundary
 
-The single-user demonstration still calculates some simulated balance, equity, and position changes in the browser. Those updates now cross the authenticated, validated API instead of writing Firestore directly, but they are not yet production-authoritative. Production completion requires deriving account financial state from durable server order, fill, position, and cash events, then narrowing account updates to configuration-only fields.
+Production account creation starts flat, normal account edits cannot change financial state, and durable server fills project balance, equity, position, average price, and risk status. The single-user demonstration still calculates simulated values in the browser, but full-state writes are accepted only when the server itself is explicitly running in Demo Mode. Continuous server-side mark-to-market equity between fills remains future work.

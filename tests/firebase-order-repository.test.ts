@@ -26,8 +26,13 @@ class FakeFirestore implements AdminFirestoreLike {
         }
         pending.set(reference.path, structuredClone(data));
       },
-      set: (reference: { path: string }, data: Record<string, unknown>) => {
-        pending.set(reference.path, structuredClone(data));
+      set: (
+        reference: { path: string },
+        data: Record<string, unknown>,
+        options?: { merge?: boolean }
+      ) => {
+        const current = pending.get(reference.path) || this.documents.get(reference.path) || {};
+        pending.set(reference.path, structuredClone(options?.merge ? { ...current, ...data } : data));
       },
     };
     const result = await handler(transaction);
@@ -72,6 +77,24 @@ test('durable repository recovers orders and idempotency records after reconstru
 
 test('durable repository atomically persists transitions and rejects stale versions', async () => {
   const firestore = new FakeFirestore();
+  firestore.documents.set('users/owner-1/accounts/account-1', {
+    ownerId: 'owner-1',
+    symbol: 'MNQ',
+    balance: 50_000,
+    equity: 50_000,
+    peakEquity: 50_000,
+    pointValue: 2,
+    startBalance: 50_000,
+    dayStartBalance: 50_000,
+    peakEodBalance: 50_000,
+    maxDrawdown: 2_500,
+    dailyLossLimit: 1_200,
+    ddType: 'trailing_eod',
+    status: 'protected',
+    position: 0,
+    avgPrice: 0,
+    financialVersion: 0,
+  });
   const repository = new FirebaseOrderRepository(firestore);
   const created = await repository.create(order());
   const event: PaperOrderEvent = {
@@ -109,15 +132,25 @@ test('durable repository atomically persists transitions and rejects stale versi
     id: 'event-acknowledged', orderId: progressed.id, ownerUid: progressed.ownerUid,
     type: 'ACKNOWLEDGED', occurredAt: '2026-11-30T12:00:03.000Z',
   }, progressed.version);
-  const filled = await repository.appendEvent({
+  const fillEvent: PaperOrderEvent = {
     id: 'event-filled', orderId: progressed.id, ownerUid: progressed.ownerUid,
     type: 'FILLED', occurredAt: '2026-11-30T12:00:04.000Z', filledQuantity: 2, price: 21_005,
-  }, progressed.version);
+  };
+  const filled = await repository.appendEvent(fillEvent, progressed.version);
   assert.equal(filled.state, 'FILLED');
   const positionPath = `users/owner-1/paperPositions/${paperPositionDocumentId('account-1', 'MNQ')}`;
   assert.equal(firestore.documents.get(positionPath)?.quantity, 2);
   assert.equal((await repository.findPosition('owner-1', 'account-1', 'MNQ'))?.averagePrice, 21_005);
   assert.equal((await repository.findFill('owner-1', 'event-filled'))?.positionAfter, 2);
+  const projectedAccount = firestore.documents.get('users/owner-1/accounts/account-1');
+  assert.equal(projectedAccount?.position, 2);
+  assert.equal(projectedAccount?.avgPrice, 21_005);
+  assert.equal(projectedAccount?.balance, 50_000);
+  assert.equal(projectedAccount?.financialVersion, 1);
+  assert.equal(projectedAccount?.lastPaperFillId, 'event-filled');
+  await repository.appendEvent(fillEvent, progressed.version);
+  assert.equal(firestore.documents.get('users/owner-1/accounts/account-1')?.financialVersion, 1);
+  assert.equal((await repository.findPosition('owner-1', 'account-1', 'MNQ'))?.version, 1);
   assert.equal(await repository.findPosition('other-owner', 'account-1', 'MNQ'), null);
 });
 

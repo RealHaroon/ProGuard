@@ -73,3 +73,4 @@ For a containerized hosted demo, follow the [hosting guide](./docs/HOSTING.md).
 
 Read [Demo State Authority](./docs/architecture/DEMO_STATE_AUTHORITY.md) before changing account, order, position, billing, or audit behavior.
 The Phase 2 server boundary is documented in [Paper-Order Authority](./docs/architecture/PHASE_2_PAPER_ORDER_AUTHORITY.md).
+Fill-driven production balances, positions, and risk status are documented in [Account Financial Authority](./docs/architecture/PHASE_2_ACCOUNT_FINANCIAL_AUTHORITY.md).

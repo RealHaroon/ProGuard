@@ -69,7 +69,20 @@ export function registerAccountRoutes(app: Express, demoMode: boolean): void {
       ? { ...storedEntitlement, planTier: 'desk' as const, maxAccounts: 999 }
       : storedEntitlement;
     try {
-      const account = await accounts.create(uid, validated.value, entitlement);
+      const createInput = demoMode ? validated.value : {
+        ...validated.value,
+        document: {
+          ...validated.value.document,
+          balance: validated.value.document.startBalance,
+          equity: validated.value.document.startBalance,
+          peakEquity: validated.value.document.startBalance,
+          peakEodBalance: validated.value.document.startBalance,
+          dayStartBalance: validated.value.document.startBalance,
+          position: 0,
+          status: 'protected' as const,
+        },
+      };
+      const account = await accounts.create(uid, createInput, entitlement);
       res.status(201).json({ ok: true, account });
     } catch (error) {
       return accountError(res, error);
@@ -85,7 +98,12 @@ export function registerAccountRoutes(app: Express, demoMode: boolean): void {
       return res.status(400).json({ ok: false, error: 'Account ID cannot be changed.' });
     }
     try {
-      const account = await (await resources()).accounts.update(ownerUid(res), accountId, validated.value);
+      const account = await (await resources()).accounts.update(
+        ownerUid(res),
+        accountId,
+        validated.value,
+        demoMode
+      );
       res.json({ ok: true, account });
     } catch (error) {
       return accountError(res, error);
