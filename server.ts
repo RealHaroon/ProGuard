@@ -60,6 +60,13 @@ import { registerBillingRoutes, registerStripeWebhookRoute } from './server/rout
 import { registerOperationsRoutes } from './server/routes/operationsRoutes.ts';
 import { registerAccountRoutes } from './server/routes/accountRoutes.ts';
 import { ServiceTelemetry, structuredLog } from './server/observability.ts';
+import { getAdminFirestore } from './server/firebaseAdmin.ts';
+import {
+  FirebaseTenantRuntimeRepository,
+  TenantRuntimeVersionConflictError,
+  type DurableBrokerRecovery,
+  type DurableTenantRuntimeSnapshot,
+} from './server/repositories/firebaseTenantRuntimeRepository.ts';
 import {
   createScopedProxy,
   requiresTenantRuntime,
@@ -103,7 +110,23 @@ function getGeminiClient(apiVersion?: string): GoogleGenAI {
 // ---------------------------------------------------------------------------
 // 2. AES-256-GCM Vault & Security Helpers
 // ---------------------------------------------------------------------------
-const SESSION_AES_KEY = crypto.randomBytes(32);
+function runtimeEncryptionKey(): Buffer {
+  const configured = (process.env.PROGUARD_RUNTIME_ENCRYPTION_KEY || '').trim();
+  const placeholder = /^(REPLACE|CHANGEME|MY_)/i.test(configured);
+  if (configured && !placeholder) {
+    const decoded = /^[a-fA-F0-9]{64}$/.test(configured)
+      ? Buffer.from(configured, 'hex')
+      : Buffer.from(configured, 'base64');
+    if (decoded.length !== 32) throw new Error('PROGUARD_RUNTIME_ENCRYPTION_KEY must decode to exactly 32 bytes.');
+    return decoded;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('PROGUARD_RUNTIME_ENCRYPTION_KEY is required in production.');
+  }
+  return crypto.randomBytes(32);
+}
+
+const SESSION_AES_KEY = runtimeEncryptionKey();
 
 function encryptSecret(plaintext: string): { iv: string; tag: string; ciphertext: string } {
   const iv = crypto.randomBytes(12);
@@ -333,6 +356,9 @@ type ActiveAdapterRegistry = Record<Exclude<ExtendedBrokerKind, 'Simulated' | 'R
 
 interface TenantRuntime {
   ownerUid: string;
+  durableVersion: number;
+  hydrated: boolean;
+  brokerRecovery: DurableBrokerRecovery | null;
   watchdogState: {
     armed: boolean;
     graceSec: number;
@@ -387,9 +413,12 @@ function createActiveAdapters(): ActiveAdapterRegistry {
 
 const tenantRuntimes = new TenantRuntimeRegistry<TenantRuntime>((ownerUid) => ({
   ownerUid,
+  durableVersion: 0,
+  hydrated: false,
+  brokerRecovery: null,
   watchdogState: {
-    armed: durableState.watchdogArmed,
-    graceSec: durableState.watchdogGraceSec,
+    armed: true,
+    graceSec: 8,
     lastHeartbeatMs: Date.now(),
     openPositionsCount: 0,
     autoFlattenTriggered: false,
@@ -411,7 +440,7 @@ const tenantRuntimes = new TenantRuntimeRegistry<TenantRuntime>((ownerUid) => ({
   rithmicAdapter: null,
   syncedCloudAccounts: new Map(),
   cloud: {
-    enabled: durableState.cloudEnforcerEnabled,
+    enabled: true,
     desktopTerminalConnected: true,
     ticksEvaluated: 0,
     lastSweepAt: null,
@@ -437,6 +466,207 @@ const rithmicAdapter = createScopedProxy(tenantRuntimes, (runtime) => (
 const syncedCloudAccounts = createScopedProxy(tenantRuntimes, (runtime) => runtime.syncedCloudAccounts);
 const cloudRuntime = createScopedProxy(tenantRuntimes, (runtime) => runtime.cloud);
 const tenantEventClients = createScopedProxy(tenantRuntimes, (runtime) => runtime.eventClients);
+
+let tenantRuntimeRepositoryPromise: Promise<FirebaseTenantRuntimeRepository> | null = null;
+const tenantRuntimeHydrations = new Map<string, Promise<void>>();
+const tenantRuntimeCheckpoints = new Map<string, Promise<void>>();
+const tenantRuntimeCheckpointTimes = new Map<string, number>();
+const PROCESS_INSTANCE_ID = crypto.randomUUID();
+const tenantLeaseExpiries = new Map<string, number>();
+const tenantLeaseDenials = new Map<string, number>();
+
+function runtimeOwnerHash(ownerUid: string): string {
+  return crypto.createHash('sha256').update(ownerUid).digest('hex').slice(0, 16);
+}
+
+async function tenantRuntimeRepository(): Promise<FirebaseTenantRuntimeRepository> {
+  if (!tenantRuntimeRepositoryPromise) {
+    tenantRuntimeRepositoryPromise = getAdminFirestore()
+      .then((firestore) => new FirebaseTenantRuntimeRepository(firestore))
+      .catch((error) => {
+        tenantRuntimeRepositoryPromise = null;
+        throw error;
+      });
+  }
+  return tenantRuntimeRepositoryPromise;
+}
+
+function recoveryEnvelopeReadable(recovery: DurableBrokerRecovery): boolean {
+  const envelopes = [recovery.encryptedToken, ...recovery.bindings.map((binding) => binding.encryptedToken)];
+  try {
+    for (const envelope of envelopes) {
+      if (envelope) decryptSecret(envelope);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyDurableTenantRuntime(runtime: TenantRuntime, snapshot: DurableTenantRuntimeSnapshot): void {
+  runtime.durableVersion = snapshot.version;
+  const readableRecovery = recoveryEnvelopeReadable(snapshot.brokerRecovery);
+  runtime.brokerRecovery = readableRecovery ? structuredClone(snapshot.brokerRecovery) : null;
+  if (!readableRecovery) {
+    structuredLog('WARN', 'tenant_runtime_recovery_key_mismatch', {
+      ownerHash: runtimeOwnerHash(runtime.ownerUid),
+    });
+  }
+  runtime.watchdogState = {
+    armed: Boolean(snapshot.watchdog.armed),
+    graceSec: Math.max(3, Math.min(60, Number(snapshot.watchdog.graceSec) || 10)),
+    lastHeartbeatMs: Number(snapshot.watchdog.lastHeartbeatMs) || Date.now(),
+    openPositionsCount: Math.max(0, Number(snapshot.watchdog.openPositionsCount) || 0),
+    autoFlattenTriggered: Boolean(snapshot.watchdog.autoFlattenTriggered),
+  };
+  runtime.watchdogEvents = structuredClone(snapshot.watchdog.events) as PersistedWatchdogEvent[];
+  runtime.cloud.enabled = Boolean(snapshot.cloud.enabled);
+  runtime.cloud.desktopTerminalConnected = Boolean(snapshot.cloud.desktopTerminalConnected);
+  runtime.cloud.ticksEvaluated = Math.max(0, Number(snapshot.cloud.ticksEvaluated) || 0);
+  runtime.cloud.lastSweepAt = snapshot.cloud.lastSweepAt || null;
+  runtime.cloud.events = structuredClone(snapshot.cloud.events) as PersistedCloudEnforcerEvent[];
+  runtime.syncedCloudAccounts.clear();
+  for (const account of snapshot.cloud.accounts as SyncedCloudAccount[]) {
+    if (account && typeof account.id === 'string' && account.id) {
+      runtime.syncedCloudAccounts.set(account.id, structuredClone(account));
+    }
+  }
+  // Network connections cannot survive a restart. Keep recovery metadata but fail closed.
+  runtime.brokerSession.mode = 'Simulated';
+  runtime.brokerSession.transport = !readableRecovery || snapshot.brokerRecovery.mode === 'Simulated'
+    ? 'simulated'
+    : 'reconnect_required';
+  runtime.accountBindings.clear();
+}
+
+function activeBrokerRecovery(runtime: TenantRuntime): DurableBrokerRecovery {
+  if (
+    runtime.brokerRecovery
+    && runtime.brokerSession.mode === 'Simulated'
+    && runtime.accountBindings.size === 0
+    && runtime.brokerSession.transport === 'reconnect_required'
+  ) return structuredClone(runtime.brokerRecovery);
+  return {
+    mode: runtime.brokerSession.mode,
+    accountSpec: runtime.brokerSession.accountSpec,
+    accountId: runtime.brokerSession.accountId,
+    baseUrl: runtime.brokerSession.baseUrl,
+    encryptedToken: runtime.brokerSession.encryptedToken,
+    connectedAt: runtime.brokerSession.connectedAt,
+    transport: runtime.brokerSession.transport,
+    bindings: [...runtime.accountBindings.values()].map((binding) => ({
+      tradingAccountId: binding.tradingAccountId,
+      accountName: binding.accountName,
+      mode: binding.mode,
+      accountSpec: binding.accountSpec,
+      accountId: binding.accountId,
+      baseUrl: binding.baseUrl,
+      transport: binding.transport,
+      encryptedToken: binding.encryptedToken,
+      connectedAt: binding.connectedAt,
+    })),
+  };
+}
+
+function durableTenantRuntimeSnapshot(runtime: TenantRuntime): Omit<DurableTenantRuntimeSnapshot, 'version'> {
+  return {
+    schemaVersion: 1,
+    ownerUid: runtime.ownerUid,
+    brokerRecovery: activeBrokerRecovery(runtime),
+    watchdog: {
+      ...runtime.watchdogState,
+      events: structuredClone(runtime.watchdogEvents),
+    },
+    cloud: {
+      enabled: runtime.cloud.enabled,
+      desktopTerminalConnected: runtime.cloud.desktopTerminalConnected,
+      ticksEvaluated: runtime.cloud.ticksEvaluated,
+      lastSweepAt: runtime.cloud.lastSweepAt,
+      events: structuredClone(runtime.cloud.events),
+      accounts: [...runtime.syncedCloudAccounts.values()].map((account) => structuredClone(account)),
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function hydrateTenantRuntime(ownerUid: string): Promise<void> {
+  const runtime = tenantRuntimes.get(ownerUid);
+  if (runtime.hydrated) return;
+  let hydration = tenantRuntimeHydrations.get(ownerUid);
+  if (!hydration) {
+    hydration = (async () => {
+      const snapshot = await (await tenantRuntimeRepository()).load(ownerUid);
+      if (snapshot) applyDurableTenantRuntime(runtime, snapshot);
+      runtime.hydrated = true;
+    })().finally(() => tenantRuntimeHydrations.delete(ownerUid));
+    tenantRuntimeHydrations.set(ownerUid, hydration);
+  }
+  await hydration;
+}
+
+function checkpointTenantRuntime(ownerUid: string, minimumIntervalMs = 0): Promise<void> {
+  if ((tenantRuntimeCheckpointTimes.get(ownerUid) || 0) > Date.now() - minimumIntervalMs) {
+    return Promise.resolve();
+  }
+  const prior = tenantRuntimeCheckpoints.get(ownerUid) || Promise.resolve();
+  const checkpoint = prior.catch(() => undefined).then(async () => {
+    const runtime = tenantRuntimes.get(ownerUid);
+    if (!runtime.hydrated) return;
+    try {
+      const saved = await (await tenantRuntimeRepository()).save(
+        durableTenantRuntimeSnapshot(runtime),
+        runtime.durableVersion
+      );
+      runtime.durableVersion = saved.version;
+      runtime.brokerRecovery = structuredClone(saved.brokerRecovery);
+      tenantRuntimeCheckpointTimes.set(ownerUid, Date.now());
+    } catch (error) {
+      if (error instanceof TenantRuntimeVersionConflictError) {
+        structuredLog('WARN', 'tenant_runtime_checkpoint_conflict', { ownerHash: runtimeOwnerHash(ownerUid) });
+        const latest = await (await tenantRuntimeRepository()).load(ownerUid).catch(() => null);
+        if (latest) runtime.durableVersion = latest.version;
+      } else {
+        structuredLog('ERROR', 'tenant_runtime_checkpoint_failed', {
+          ownerHash: runtimeOwnerHash(ownerUid),
+          errorMessage: error instanceof Error ? error.message.slice(0, 300) : 'Unknown error',
+        });
+      }
+    }
+  }).finally(() => {
+    if (tenantRuntimeCheckpoints.get(ownerUid) === checkpoint) tenantRuntimeCheckpoints.delete(ownerUid);
+  });
+  tenantRuntimeCheckpoints.set(ownerUid, checkpoint);
+  return checkpoint;
+}
+
+async function holdsTenantSafetyLease(ownerUid: string): Promise<boolean> {
+  const cacheKey = `${ownerUid}:safety-sweep`;
+  if ((tenantLeaseExpiries.get(cacheKey) || 0) > Date.now() + 5_000) return true;
+  if ((tenantLeaseDenials.get(cacheKey) || 0) > Date.now()) return false;
+  try {
+    const result = await (await tenantRuntimeRepository()).acquireLease(
+      ownerUid,
+      'safety-sweep',
+      PROCESS_INSTANCE_ID,
+      new Date(),
+      30_000
+    );
+    if (result.acquired) {
+      tenantLeaseDenials.delete(cacheKey);
+      tenantLeaseExpiries.set(cacheKey, Date.parse(result.expiresAt));
+    } else {
+      tenantLeaseDenials.set(cacheKey, Math.max(Date.now() + 1_000, Date.parse(result.expiresAt) - 1_000));
+    }
+    return result.acquired;
+  } catch (error) {
+    structuredLog('ERROR', 'tenant_runtime_lease_failed', {
+      ownerHash: runtimeOwnerHash(ownerUid),
+      errorMessage: error instanceof Error ? error.message.slice(0, 300) : 'Unknown error',
+    });
+    if (DEMO_MODE) tenantLeaseExpiries.set(cacheKey, Date.now() + 10_000);
+    return DEMO_MODE;
+  }
+}
 
 // Live Economic Calendar cache (10 minute TTL)
 interface NormalizedCalEvent {
@@ -664,24 +894,27 @@ async function runCloudIndependentRiskSweep(manualTrigger = false): Promise<Pers
   }
 }
 
+const scheduledSafetyOwners = new Set<string>();
 setInterval(() => {
   if (marketState.streaming) {
     stepMarketPrice();
   }
   for (const [ownerUid, runtime] of tenantRuntimes.entries()) {
-    tenantRuntimes.run(ownerUid, () => {
-      if (runtime.cloud.enabled && runtime.syncedCloudAccounts.size > 0) {
-        void runCloudIndependentRiskSweep(false);
-      }
-      if (
-        runtime.watchdogState.armed &&
-        runtime.watchdogState.openPositionsCount > 0 &&
-        !runtime.watchdogState.autoFlattenTriggered &&
-        Date.now() - runtime.watchdogState.lastHeartbeatMs > runtime.watchdogState.graceSec * 1000
-      ) {
-        void executeServerWatchdogFlatten();
-      }
-    });
+    const hasCloudWork = runtime.cloud.enabled && runtime.syncedCloudAccounts.size > 0;
+    const hasWatchdogWork = runtime.watchdogState.armed
+      && runtime.watchdogState.openPositionsCount > 0
+      && !runtime.watchdogState.autoFlattenTriggered
+      && Date.now() - runtime.watchdogState.lastHeartbeatMs > runtime.watchdogState.graceSec * 1000;
+    if ((!hasCloudWork && !hasWatchdogWork) || scheduledSafetyOwners.has(ownerUid)) continue;
+    scheduledSafetyOwners.add(ownerUid);
+    void (async () => {
+      if (!await holdsTenantSafetyLease(ownerUid)) return;
+      await tenantRuntimes.run(ownerUid, async () => {
+        if (hasCloudWork) await runCloudIndependentRiskSweep(false);
+        if (hasWatchdogWork) await executeServerWatchdogFlatten();
+      });
+      await checkpointTenantRuntime(ownerUid, 10_000);
+    })().finally(() => scheduledSafetyOwners.delete(ownerUid));
   }
 }, 700);
 
@@ -694,7 +927,15 @@ const tenantRuntimeCleanup = setInterval(() => {
     && runtime.syncedCloudAccounts.size === 0
     && runtime.watchdogState.openPositionsCount === 0
     && !runtime.cloud.sweepInFlight
+    && !tenantRuntimeCheckpoints.has(runtime.ownerUid)
   ));
+  const expiredBefore = Date.now() - 60_000;
+  for (const [key, expiresAt] of tenantLeaseExpiries) {
+    if (expiresAt < expiredBefore) tenantLeaseExpiries.delete(key);
+  }
+  for (const [key, retryAt] of tenantLeaseDenials) {
+    if (retryAt < expiredBefore) tenantLeaseDenials.delete(key);
+  }
 }, 60_000);
 tenantRuntimeCleanup.unref();
 
@@ -713,7 +954,16 @@ async function startServer() {
     const ownerUid = res.locals.auth?.uid;
     if (typeof ownerUid !== 'string' || !ownerUid) return next();
     if (!requiresTenantRuntime(req.path)) return next();
-    tenantRuntimes.run(ownerUid, next);
+    void hydrateTenantRuntime(ownerUid)
+      .then(() => tenantRuntimes.run(ownerUid, () => {
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+          res.once('finish', () => {
+            if (res.statusCode < 500) void checkpointTenantRuntime(ownerUid);
+          });
+        }
+        next();
+      }))
+      .catch(next);
   });
   registerBillingRoutes(app, DEMO_MODE);
   registerAccountRoutes(app, DEMO_MODE);
@@ -1135,6 +1385,7 @@ async function startServer() {
   });
 
   app.get('/api/brokers/sessions', (_req, res) => {
+    const runtime = tenantRuntimes.current();
     const bindings = Array.from(accountBindings.values()).map((b) => ({
       tradingAccountId: b.tradingAccountId,
       accountName: b.accountName,
@@ -1153,6 +1404,13 @@ async function startServer() {
         connectedAt: brokerSession.connectedAt,
       },
       accountBindings: bindings,
+      recovery: runtime.brokerRecovery ? {
+        available: runtime.brokerRecovery.mode !== 'Simulated' || runtime.brokerRecovery.bindings.length > 0,
+        primaryMode: runtime.brokerRecovery.mode,
+        primaryAccountSpec: runtime.brokerRecovery.accountSpec,
+        bindingCount: runtime.brokerRecovery.bindings.length,
+        requiresReconnect: brokerSession.transport === 'reconnect_required',
+      } : null,
     });
   });
 
@@ -3702,14 +3960,19 @@ async function startServer() {
       process.exit(1);
     }, 10_000);
     deadline.unref();
+    const runtimeFlush = Promise.allSettled(
+      tenantRuntimes.entries()
+        .filter(([, runtime]) => runtime.hydrated)
+        .map(([ownerUid]) => checkpointTenantRuntime(ownerUid))
+    );
     for (const response of sseClients) response.end();
     for (const [, runtime] of tenantRuntimes.entries()) {
       for (const response of runtime.eventClients) response.end();
       runtime.eventClients.clear();
     }
-    httpServer.close((error) => {
-      clearTimeout(deadline);
+    httpServer.close(async (error) => {
       if (error) {
+        clearTimeout(deadline);
         structuredLog('ERROR', 'server_shutdown_failed', {
           signal,
           errorName: error.name,
@@ -3717,6 +3980,8 @@ async function startServer() {
         });
         process.exit(1);
       }
+      await runtimeFlush;
+      clearTimeout(deadline);
       structuredLog('INFO', 'server_shutdown_complete', { signal });
       process.exit(0);
     });

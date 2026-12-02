@@ -75,3 +75,4 @@ Read [Demo State Authority](./docs/architecture/DEMO_STATE_AUTHORITY.md) before 
 The Phase 2 server boundary is documented in [Paper-Order Authority](./docs/architecture/PHASE_2_PAPER_ORDER_AUTHORITY.md).
 Fill-driven production balances, positions, and risk status are documented in [Account Financial Authority](./docs/architecture/PHASE_2_ACCOUNT_FINANCIAL_AUTHORITY.md).
 Process-local broker, watchdog, cloud-enforcer, and private event state is partitioned as described in [Tenant Runtime Isolation](./docs/architecture/PHASE_2_TENANT_RUNTIME_ISOLATION.md).
+Firestore snapshots, encrypted recovery metadata, and distributed safety-worker leases are described in [Durable Runtime Coordination](./docs/architecture/PHASE_2_DURABLE_RUNTIME_COORDINATION.md).

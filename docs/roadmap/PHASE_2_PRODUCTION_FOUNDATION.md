@@ -101,6 +101,18 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Close tenant event streams during graceful shutdown.
 - [x] Test concurrent context isolation, missing-context failure, capacity limits, and safe idle cleanup.
 
+### Milestone 10: Durable Runtime Coordination
+
+- [x] Persist owner-scoped watchdog, cloud-enforcer, and broker recovery snapshots in Firestore.
+- [x] Version runtime snapshots and detect concurrent server write conflicts.
+- [x] Hydrate tenant safety state before authenticated runtime requests.
+- [x] Checkpoint successful mutations, scheduled safety work, and graceful shutdown state.
+- [x] Require a stable 32-byte production key for durable broker credential encryption.
+- [x] Restore broker metadata fail-closed with an explicit reconnect requirement.
+- [x] Coordinate watchdog and cloud workers through renewable owner-scoped Firestore leases.
+- [x] Deny browser access to runtime snapshots and lease documents.
+- [x] Test snapshot isolation, optimistic conflicts, lease exclusion, renewal, and expiry takeover.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

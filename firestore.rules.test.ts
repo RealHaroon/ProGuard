@@ -227,3 +227,13 @@ test('server billing entitlements and webhook receipts are inaccessible to clien
   await assertFails(getDoc(receipt));
   await assertFails(setDoc(receipt, { eventId: 'evt_forged' }));
 });
+
+test('tenant runtime snapshots and distributed leases are server-only', async () => {
+  const db = auth(OWNER);
+  const runtime = doc(db, `users/${OWNER}/runtime/tenant`);
+  const lease = doc(db, `users/${OWNER}/runtimeLeases/safety-sweep`);
+  await assertFails(getDoc(runtime));
+  await assertFails(setDoc(runtime, { ownerUid: OWNER, brokerRecovery: {} }));
+  await assertFails(getDoc(lease));
+  await assertFails(setDoc(lease, { ownerUid: OWNER, holderId: 'forged' }));
+});

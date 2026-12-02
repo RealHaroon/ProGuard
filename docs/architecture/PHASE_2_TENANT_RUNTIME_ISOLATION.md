@@ -16,4 +16,4 @@ The registry rejects invalid owner keys, caps total entries, lazily constructs h
 
 ## Remaining Durability Work
 
-This milestone prevents process-local cross-user state contamination, but broker sessions and watchdog/cloud runtime state still disappear on process restart. Production completion requires durable encrypted broker-session metadata, a distributed lease for active workers, Firestore-backed cloud/watchdog configuration and events, and replacement of the remaining shared legacy `.proguard-server-state.json` data.
+Tenant watchdog/cloud state and encrypted broker recovery metadata now have Firestore snapshots and distributed worker leases. Live network connections still require an explicit reconnect after restart, and remaining legacy features must still be migrated away from shared `.proguard-server-state.json` data.
