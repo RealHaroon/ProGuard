@@ -292,6 +292,11 @@ service cloud.firestore {
       match /auditChain/{documentId} {
         allow read, write: if false;
       }
+
+      // Alert delivery jobs are leased and mutated only by trusted workers.
+      match /alertOutbox/{messageId} {
+        allow read, write: if false;
+      }
     }
   }
 }

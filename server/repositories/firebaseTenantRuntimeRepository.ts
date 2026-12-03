@@ -53,6 +53,7 @@ export interface DurableTenantRuntimeSnapshot {
     sessionStartMs: number;
   };
   alertRecovery?: {
+    configurationVersion?: number;
     webhookUrl: DurableEncryptedSecret | null;
     telegramBotToken: DurableEncryptedSecret | null;
     telegramChatId: DurableEncryptedSecret | null;
@@ -141,6 +142,10 @@ export class FirebaseTenantRuntimeRepository {
       ))
       || (value.alertRecovery !== undefined && (
         !value.alertRecovery
+        || (value.alertRecovery.configurationVersion !== undefined && (
+          !Number.isSafeInteger(value.alertRecovery.configurationVersion)
+          || value.alertRecovery.configurationVersion < 0
+        ))
         || !validEncryptedSecret(value.alertRecovery.webhookUrl)
         || !validEncryptedSecret(value.alertRecovery.telegramBotToken)
         || !validEncryptedSecret(value.alertRecovery.telegramChatId)

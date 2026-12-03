@@ -146,6 +146,18 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Apply per-owner dispatch rate limits and five-second provider timeouts.
 - [x] Test input validation, redaction, encrypted snapshot recovery, malformed envelopes, and tenant route selection.
 
+### Milestone 14: Durable Alert Delivery
+
+- [x] Replace request-bound provider calls with owner-scoped Firestore delivery jobs.
+- [x] Require request idempotency keys and reject reuse with different alert content.
+- [x] Lease delivery attempts transactionally so concurrent workers cannot process the same job.
+- [x] Checkpoint successful channels individually and skip them during later retries.
+- [x] Retry transient provider failures with bounded exponential backoff and dead-letter permanent failures.
+- [x] Reject queued jobs when encrypted channel configuration changes before delivery.
+- [x] Add immediate background processing plus an internal scheduler endpoint for restart recovery.
+- [x] Deny browser access to delivery jobs and add the required collection-group indexes.
+- [x] Test duplicate enqueueing, lease exclusion, partial success, retry recovery, dead-lettering, and due-job discovery.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

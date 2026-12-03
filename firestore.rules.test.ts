@@ -247,3 +247,14 @@ test('immutable audit entries and chain heads are server-only', async () => {
   await assertFails(getDoc(head));
   await assertFails(setDoc(head, { ownerUid: OWNER, totalCount: 0, headHash: '0'.repeat(64) }));
 });
+
+test('alert delivery outbox records are server-only', async () => {
+  const db = auth(OWNER);
+  const message = doc(db, `users/${OWNER}/alertOutbox/forged-message`);
+  await assertFails(getDoc(message));
+  await assertFails(setDoc(message, {
+    ownerUid: OWNER,
+    status: 'COMPLETED',
+    deliveredChannels: ['twilioSms'],
+  }));
+});

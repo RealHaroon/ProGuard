@@ -79,3 +79,4 @@ Firestore snapshots, encrypted recovery metadata, and distributed safety-worker 
 Owner-scoped template catalogs, account bindings, and session locks are described in [Tenant Risk-Policy Authority](./docs/architecture/PHASE_2_TENANT_RISK_POLICY.md).
 Transactional owner-scoped discipline records and tamper verification are described in [Immutable Tenant Audit Authority](./docs/architecture/PHASE_2_IMMUTABLE_AUDIT_AUTHORITY.md).
 Encrypted webhook, Telegram, SMS, and voice configuration is described in [Tenant Alert-Channel Security](./docs/architecture/PHASE_2_TENANT_ALERT_SECURITY.md).
+Idempotent queued delivery, channel checkpoints, retries, and dead-letter handling are described in [Durable Alert Delivery](./docs/architecture/PHASE_2_DURABLE_ALERT_DELIVERY.md).

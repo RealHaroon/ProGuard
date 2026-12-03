@@ -1416,7 +1416,10 @@ function ProGuardApp() {
         if (alertWebhookUrlRef.current || externalAlertsReady) {
           void apiFetch('/api/v2/alerts/dispatch', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'Idempotency-Key': `risk-${newAlerts[0].id}-initial`,
+            },
             body: JSON.stringify({
               severity: topSeverity,
               accountName: newAlerts[0].accountName,
@@ -1571,7 +1574,10 @@ function ProGuardApp() {
               dispatchedEscalationsRef.current.add(smsKey);
               void apiFetch('/api/v2/alerts/dispatch', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Idempotency-Key': `risk-${al.id}-sms`,
+                },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'sms' }),
               }).catch(() => {});
             }
@@ -1583,7 +1589,10 @@ function ProGuardApp() {
               dispatchedEscalationsRef.current.add(callKey);
               void apiFetch('/api/v2/alerts/dispatch', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Idempotency-Key': `risk-${al.id}-call`,
+                },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'call' }),
               }).catch(() => {});
             }

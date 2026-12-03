@@ -49,7 +49,16 @@ async function firebaseReady(): Promise<boolean> {
   return readinessCache.ready;
 }
 
-export function registerOperationsRoutes(app: Express, telemetry: ServiceTelemetry): void {
+export function registerOperationsRoutes(
+  app: Express,
+  telemetry: ServiceTelemetry,
+  options?: { runAlertDeliveryJob(limit: number): Promise<{
+    discovered: number;
+    processed: number;
+    skipped: number;
+    failed: number;
+  }> }
+): void {
   const internalAuth = createInternalAuthMiddleware(process.env.PROGUARD_INTERNAL_TOKEN || '');
 
   app.get('/api/ready', asyncRoute(async (_req, res) => {
@@ -79,4 +88,20 @@ export function registerOperationsRoutes(app: Express, telemetry: ServiceTelemet
     });
     res.status(result.failed ? 207 : 200).json({ ok: result.failed === 0, result });
   }));
+
+  if (options) {
+    app.post('/api/internal/jobs/alerts', internalAuth, asyncRoute(async (req, res) => {
+      const requestedLimit = Number(req.query.limit || 10);
+      const limit = Number.isSafeInteger(requestedLimit) ? requestedLimit : 10;
+      const startedAt = Date.now();
+      const result = await options.runAlertDeliveryJob(limit);
+      telemetry.recordJob('alert_delivery', result);
+      structuredLog(result.failed ? 'WARN' : 'INFO', 'alert_delivery_job', {
+        requestId: res.locals.requestId,
+        ...result,
+        durationMs: Date.now() - startedAt,
+      });
+      res.status(result.failed ? 207 : 200).json({ ok: result.failed === 0, result });
+    }));
+  }
 }

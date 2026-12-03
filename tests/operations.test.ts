@@ -4,6 +4,7 @@ import test from 'node:test';
 import { verifyInternalBearer } from '../server/internalAuth.ts';
 import { ServiceTelemetry } from '../server/observability.ts';
 import { PaperOrderReconciliationJob } from '../server/services/paperOrderReconciliationJob.ts';
+import { AlertDeliveryJob } from '../server/services/alertDeliveryJob.ts';
 
 test('internal operations authentication fails closed and compares bearer secrets', () => {
   const secret = 's'.repeat(40);
@@ -70,4 +71,31 @@ test('durable reconciliation jobs isolate failures and cap batch size', async ()
     failed: 1,
   });
   assert.equal(requestedLimit, 100);
+});
+
+test('alert delivery jobs isolate a failed tenant message from the rest of the batch', async () => {
+  let requestedLimit = 0;
+  const source = {
+    listDue: async (_now: Date, limit: number) => {
+      requestedLimit = limit;
+      return [
+        { ownerUid: 'owner-1', messageId: 'alert:one' },
+        { ownerUid: 'owner-2', messageId: 'alert:two' },
+      ];
+    },
+  };
+  const processor = {
+    process: async (_ownerUid: string, messageId: string) => {
+      if (messageId.endsWith('one')) throw new Error('provider unavailable');
+      return { status: 'COMPLETED' };
+    },
+  };
+  const job = new AlertDeliveryJob(source, processor, () => new Date('2026-12-03T00:00:00Z'));
+  assert.deepEqual(await job.run(50), {
+    discovered: 2,
+    processed: 1,
+    skipped: 0,
+    failed: 1,
+  });
+  assert.equal(requestedLimit, 10);
 });

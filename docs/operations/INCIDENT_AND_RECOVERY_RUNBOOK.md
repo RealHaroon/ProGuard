@@ -5,8 +5,9 @@
 1. Confirm `/api/ready`, deployment health, Firestore status, and scheduler history.
 2. Correlate failures using `requestId`; inspect structured logs without copying secrets into tickets.
 3. Disable affected ingress or scheduler traffic if continued processing could corrupt state.
-4. Preserve webhook receipts, order events, fill records, and outbox documents for investigation.
-5. Assign an incident lead, record UTC timestamps, user impact, decisions, and recovery actions.
+4. For alert incidents, inspect `alertOutbox` jobs with `status == DEAD`; preserve them as evidence, correct the provider or tenant configuration, and enqueue a new idempotent delivery rather than rewriting the failed record.
+5. Preserve webhook receipts, order events, fill records, and outbox documents for investigation.
+6. Assign an incident lead, record UTC timestamps, user impact, decisions, and recovery actions.
 
 Escalate immediately for cross-user access, credential exposure, duplicate execution, corrupted positions, lost billing events, or inability to reconcile Firestore state. Notify affected users only through the approved support channel and avoid promising recovery times before scope is known.
 

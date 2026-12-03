@@ -52,6 +52,7 @@ function snapshot(ownerUid = 'owner-1'): Omit<DurableTenantRuntimeSnapshot, 'ver
       sessionStartMs: 1,
     },
     alertRecovery: {
+      configurationVersion: 3,
       webhookUrl: { iv: 'aa'.repeat(12), tag: 'bb'.repeat(16), ciphertext: 'cc' },
       telegramBotToken: null,
       telegramChatId: null,
@@ -74,6 +75,7 @@ test('persists owner-scoped runtime snapshots with optimistic versions', async (
   });
   assert.equal((await repository.load('owner-1'))?.riskPolicy?.sessionLockStarted, true);
   assert.equal((await repository.load('owner-1'))?.alertRecovery?.webhookUrl?.ciphertext, 'cc');
+  assert.equal((await repository.load('owner-1'))?.alertRecovery?.configurationVersion, 3);
   assert.equal((await repository.load('owner-1'))?.alertRecovery?.smsPhoneNumber?.ciphertext, '33');
   assert.equal(await repository.load('owner-2'), null);
   await assert.rejects(() => repository.save(snapshot(), 0), TenantRuntimeVersionConflictError);

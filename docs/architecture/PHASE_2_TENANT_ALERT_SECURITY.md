@@ -12,4 +12,4 @@ Webhook URLs must use HTTPS, contain no embedded credentials or custom port, and
 
 Telegram tokens and chat IDs use strict format checks. SMS destinations require E.164 format. Dispatch requests accept only warning, emergency, or critical severity, bound account and message lengths, and known escalation stages. Provider calls time out after five seconds, and each owner is limited to 30 dispatch requests per minute.
 
-Twilio provider credentials remain deployment secrets. Tenant snapshots store only the destination and whether voice escalation is enabled. Delivery currently occurs directly during the request; durable delivery attempts, retries, deduplication, and dead-letter handling remain future queue work.
+Twilio provider credentials remain deployment secrets. Tenant snapshots store only the destination and whether voice escalation is enabled. Alert requests enqueue owner-scoped delivery jobs; durable delivery behavior is documented in [Durable Alert Delivery](./PHASE_2_DURABLE_ALERT_DELIVERY.md).

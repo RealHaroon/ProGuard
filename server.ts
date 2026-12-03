@@ -76,6 +76,16 @@ import {
   type AuditChainSummary,
 } from './server/repositories/firebaseAuditRepository.ts';
 import {
+  createAlertDeliveryMessage,
+  validateAlertIdempotencyKey,
+  type AlertDeliveryChannel,
+  type AlertDeliveryMessage,
+} from './server/domain/alertOutbox.ts';
+import { FirebaseAlertOutboxRepository } from './server/repositories/firebaseAlertOutboxRepository.ts';
+import { AlertIdempotencyConflictError } from './server/repositories/alertOutboxRepository.ts';
+import { AlertDeliveryWorker, NonRetryableAlertDeliveryError } from './server/services/alertDeliveryWorker.ts';
+import { AlertDeliveryJob } from './server/services/alertDeliveryJob.ts';
+import {
   FirebaseTenantRuntimeRepository,
   TenantRuntimeVersionConflictError,
   type DurableBrokerRecovery,
@@ -389,6 +399,7 @@ interface TenantRuntime {
     sessionStartMs: number;
   };
   alertRecovery: {
+    configurationVersion: number;
     webhookUrl: DurableEncryptedSecret | null;
     telegramBotToken: DurableEncryptedSecret | null;
     telegramChatId: DurableEncryptedSecret | null;
@@ -468,6 +479,7 @@ const tenantRuntimes = new TenantRuntimeRegistry<TenantRuntime>((ownerUid) => ({
     sessionStartMs: Date.now(),
   },
   alertRecovery: {
+    configurationVersion: 0,
     webhookUrl: null,
     telegramBotToken: null,
     telegramChatId: null,
@@ -506,6 +518,7 @@ function validRiskAccountId(value: unknown): boolean {
 
 let tenantRuntimeRepositoryPromise: Promise<FirebaseTenantRuntimeRepository> | null = null;
 let auditRepositoryPromise: Promise<FirebaseAuditRepository> | null = null;
+let alertOutboxRepositoryPromise: Promise<FirebaseAlertOutboxRepository> | null = null;
 const tenantRuntimeHydrations = new Map<string, Promise<void>>();
 const tenantRuntimeCheckpoints = new Map<string, Promise<void>>();
 const tenantRuntimeCheckpointTimes = new Map<string, number>();
@@ -518,20 +531,26 @@ function runtimeOwnerHash(ownerUid: string): string {
   return crypto.createHash('sha256').update(ownerUid).digest('hex').slice(0, 16);
 }
 
-function decryptedAlertChannels(): {
+interface DecryptedAlertChannels {
   webhookUrl: string;
   telegramBotToken: string;
   telegramChatId: string;
   smsPhoneNumber: string;
   enableTwilioVoice: boolean;
-} {
+}
+
+function decryptAlertChannels(recovery: TenantRuntime['alertRecovery']): DecryptedAlertChannels {
   return {
-    webhookUrl: alertRecovery.webhookUrl ? decryptSecret(alertRecovery.webhookUrl) : '',
-    telegramBotToken: alertRecovery.telegramBotToken ? decryptSecret(alertRecovery.telegramBotToken) : '',
-    telegramChatId: alertRecovery.telegramChatId ? decryptSecret(alertRecovery.telegramChatId) : '',
-    smsPhoneNumber: alertRecovery.smsPhoneNumber ? decryptSecret(alertRecovery.smsPhoneNumber) : '',
-    enableTwilioVoice: alertRecovery.enableTwilioVoice,
+    webhookUrl: recovery.webhookUrl ? decryptSecret(recovery.webhookUrl) : '',
+    telegramBotToken: recovery.telegramBotToken ? decryptSecret(recovery.telegramBotToken) : '',
+    telegramChatId: recovery.telegramChatId ? decryptSecret(recovery.telegramChatId) : '',
+    smsPhoneNumber: recovery.smsPhoneNumber ? decryptSecret(recovery.smsPhoneNumber) : '',
+    enableTwilioVoice: recovery.enableTwilioVoice,
   };
+}
+
+function decryptedAlertChannels(): DecryptedAlertChannels {
+  return decryptAlertChannels(alertRecovery);
 }
 
 function consumeAlertDispatchQuota(ownerUid: string): boolean {
@@ -543,6 +562,154 @@ function consumeAlertDispatchQuota(ownerUid: string): boolean {
   bucket.count += 1;
   alertDispatchBuckets.set(ownerUid, bucket);
   return bucket.count <= 30;
+}
+
+function configuredAlertChannels(
+  channels: ReturnType<typeof decryptedAlertChannels>,
+  request: ReturnType<typeof validateAlertDispatch>
+): AlertDeliveryChannel[] {
+  const configured: AlertDeliveryChannel[] = [];
+  if (channels.webhookUrl) configured.push('webhook');
+  if (channels.telegramBotToken && channels.telegramChatId) configured.push('telegram');
+  if (channels.smsPhoneNumber
+    && (request.escalationStage === 'sms' || request.escalationStage === 'call' || request.severity === 'critical')) {
+    configured.push('twilioSms');
+  }
+  if (channels.smsPhoneNumber && channels.enableTwilioVoice && request.escalationStage === 'call') {
+    configured.push('twilioVoice');
+  }
+  return configured;
+}
+
+function alertText(message: AlertDeliveryMessage): string {
+  const { severity, accountName, message: detail } = message.request;
+  return `[ProGuard ${severity.toUpperCase()}] ${accountName ? `${accountName}: ` : ''}${detail}`;
+}
+
+function providerResponseError(channel: AlertDeliveryChannel, status: number): Error {
+  const description = `${channel} provider returned HTTP ${status}.`;
+  return status === 408 || status === 429 || status >= 500
+    ? new Error(description)
+    : new NonRetryableAlertDeliveryError(description);
+}
+
+async function sendQueuedAlertChannel(
+  message: AlertDeliveryMessage,
+  channel: AlertDeliveryChannel,
+  durableConfig: { configurationVersion: number; channels: DecryptedAlertChannels }
+): Promise<void> {
+  if (durableConfig.configurationVersion !== message.configurationVersion) {
+    throw new NonRetryableAlertDeliveryError('Alert configuration changed after this delivery was queued.');
+  }
+  const channels = durableConfig.channels;
+  const text = alertText(message);
+  let response: Response;
+  if (channel === 'webhook') {
+    if (!channels.webhookUrl) throw new NonRetryableAlertDeliveryError('Webhook is no longer configured.');
+    const webhookUrl = validateAlertConfigPatch(
+      { webhookUrl: channels.webhookUrl },
+      process.env.PROGUARD_ALERT_WEBHOOK_HOSTS
+    ).webhookUrl;
+    response = await fetch(String(webhookUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: text,
+        ...message.request,
+        deliveryId: message.id,
+        ts: new Date().toISOString(),
+      }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } else if (channel === 'telegram') {
+    if (!channels.telegramBotToken || !channels.telegramChatId) {
+      throw new NonRetryableAlertDeliveryError('Telegram is no longer configured.');
+    }
+    response = await fetch(`https://api.telegram.org/bot${channels.telegramBotToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: channels.telegramChatId, text }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } else {
+    const twSid = process.env.TWILIO_ACCOUNT_SID;
+    const twTok = process.env.TWILIO_AUTH_TOKEN;
+    const twFrom = process.env.TWILIO_FROM_NUMBER;
+    if (!twSid || !twTok || !twFrom || !channels.smsPhoneNumber) {
+      throw new NonRetryableAlertDeliveryError('Twilio delivery is not fully configured.');
+    }
+    const authorization = 'Basic ' + Buffer.from(`${twSid}:${twTok}`).toString('base64');
+    if (channel === 'twilioSms') {
+      const params = new URLSearchParams({
+        To: channels.smsPhoneNumber,
+        From: twFrom,
+        Body: text.slice(0, 320),
+      });
+      response = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Messages.json`, {
+        method: 'POST',
+        headers: { Authorization: authorization, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+        signal: AbortSignal.timeout(5_000),
+      });
+    } else {
+      if (!channels.enableTwilioVoice) {
+        throw new NonRetryableAlertDeliveryError('Twilio voice escalation is disabled.');
+      }
+      const spokenText = text.slice(0, 280).replace(/[<>&"']/g, (character) => ({
+        '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;',
+      })[character] || character);
+      const params = new URLSearchParams({
+        To: channels.smsPhoneNumber,
+        From: twFrom,
+        Twiml: `<Response><Say>${spokenText}</Say></Response>`,
+      });
+      response = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Calls.json`, {
+        method: 'POST',
+        headers: { Authorization: authorization, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+        signal: AbortSignal.timeout(5_000),
+      });
+    }
+  }
+  if (!response.ok) throw providerResponseError(channel, response.status);
+}
+
+async function loadDurableAlertConfig(ownerUid: string): Promise<{
+  configurationVersion: number;
+  channels: DecryptedAlertChannels;
+}> {
+  const snapshot = await (await tenantRuntimeRepository()).load(ownerUid);
+  if (!snapshot?.alertRecovery || !alertRecoveryReadable({
+    ...snapshot.alertRecovery,
+    configurationVersion: snapshot.alertRecovery.configurationVersion ?? 0,
+  })) {
+    throw new NonRetryableAlertDeliveryError('Durable alert configuration is unavailable or unreadable.');
+  }
+  return {
+    configurationVersion: snapshot.alertRecovery.configurationVersion ?? 0,
+    channels: decryptAlertChannels({
+      ...snapshot.alertRecovery,
+      configurationVersion: snapshot.alertRecovery.configurationVersion ?? 0,
+    }),
+  };
+}
+
+async function processAlertDelivery(ownerUid: string, messageId: string) {
+  const outbox = await alertOutboxRepository();
+  let durableConfig: Promise<{ configurationVersion: number; channels: DecryptedAlertChannels }> | null = null;
+  const loadDurableConfig = () => {
+    durableConfig ||= loadDurableAlertConfig(ownerUid);
+    return durableConfig!;
+  };
+  const worker = new AlertDeliveryWorker(outbox, {
+    send: async (message, channel) => sendQueuedAlertChannel(message, channel, await loadDurableConfig()),
+  });
+  return worker.process(ownerUid, messageId);
+}
+
+async function runAlertDeliveryJob(limit: number) {
+  const outbox = await alertOutboxRepository();
+  return new AlertDeliveryJob(outbox, { process: processAlertDelivery }).run(limit);
 }
 
 async function tenantRuntimeRepository(): Promise<FirebaseTenantRuntimeRepository> {
@@ -567,6 +734,18 @@ async function auditRepository(): Promise<FirebaseAuditRepository> {
       });
   }
   return auditRepositoryPromise;
+}
+
+async function alertOutboxRepository(): Promise<FirebaseAlertOutboxRepository> {
+  if (!alertOutboxRepositoryPromise) {
+    alertOutboxRepositoryPromise = getAdminFirestore()
+      .then((firestore) => new FirebaseAlertOutboxRepository(firestore))
+      .catch((error) => {
+        alertOutboxRepositoryPromise = null;
+        throw error;
+      });
+  }
+  return alertOutboxRepositoryPromise;
 }
 
 function legacyAuditSummary(): AuditChainSummary {
@@ -627,6 +806,27 @@ function alertRecoveryReadable(recovery: TenantRuntime['alertRecovery']): boolea
   }
 }
 
+function encryptedSecretEqual(
+  left: DurableEncryptedSecret | null | undefined,
+  right: DurableEncryptedSecret | null | undefined
+): boolean {
+  if (!left || !right) return left === right;
+  return left.iv === right.iv && left.tag === right.tag && left.ciphertext === right.ciphertext;
+}
+
+function alertRecoveryMatches(
+  stored: DurableTenantRuntimeSnapshot['alertRecovery'],
+  expected: TenantRuntime['alertRecovery']
+): boolean {
+  return Boolean(stored)
+    && (stored?.configurationVersion ?? 0) === expected.configurationVersion
+    && stored?.enableTwilioVoice === expected.enableTwilioVoice
+    && encryptedSecretEqual(stored?.webhookUrl, expected.webhookUrl)
+    && encryptedSecretEqual(stored?.telegramBotToken, expected.telegramBotToken)
+    && encryptedSecretEqual(stored?.telegramChatId, expected.telegramChatId)
+    && encryptedSecretEqual(stored?.smsPhoneNumber, expected.smsPhoneNumber);
+}
+
 function applyDurableTenantRuntime(runtime: TenantRuntime, snapshot: DurableTenantRuntimeSnapshot): void {
   runtime.durableVersion = snapshot.version;
   const readableRecovery = recoveryEnvelopeReadable(snapshot.brokerRecovery);
@@ -663,9 +863,13 @@ function applyDurableTenantRuntime(runtime: TenantRuntime, snapshot: DurableTena
   }
   if (snapshot.alertRecovery) {
     if (alertRecoveryReadable(snapshot.alertRecovery)) {
-      runtime.alertRecovery = structuredClone(snapshot.alertRecovery);
+      runtime.alertRecovery = {
+        ...structuredClone(snapshot.alertRecovery),
+        configurationVersion: snapshot.alertRecovery.configurationVersion ?? 0,
+      };
     } else {
       runtime.alertRecovery = {
+        configurationVersion: 0,
         webhookUrl: null,
         telegramBotToken: null,
         telegramChatId: null,
@@ -1104,7 +1308,7 @@ async function startServer() {
   app.use(telemetry.requestMiddleware);
   registerStripeWebhookRoute(app, DEMO_MODE);
   app.use(express.json({ limit: '1mb' }));
-  registerOperationsRoutes(app, telemetry);
+  registerOperationsRoutes(app, telemetry, { runAlertDeliveryJob });
   app.use('/api', apiRateLimit, requireDemoOwner);
   app.use('/api', (req, res, next) => {
     const ownerUid = res.locals.auth?.uid;
@@ -1114,7 +1318,9 @@ async function startServer() {
       .then(() => tenantRuntimes.run(ownerUid, () => {
         if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
           res.once('finish', () => {
-            if (res.statusCode < 500) void checkpointTenantRuntime(ownerUid);
+            if (res.statusCode < 500 && !res.locals.tenantRuntimeCheckpointed) {
+              void checkpointTenantRuntime(ownerUid);
+            }
           });
         }
         next();
@@ -2721,7 +2927,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v2/alerts/config', (req, res) => {
+  app.post('/api/v2/alerts/config', asyncRoute(async (req, res) => {
     let patch: ReturnType<typeof validateAlertConfigPatch>;
     try {
       patch = validateAlertConfigPatch(req.body || {}, process.env.PROGUARD_ALERT_WEBHOOK_HOSTS);
@@ -2747,6 +2953,43 @@ async function startServer() {
     alertRecovery.telegramChatId = next.telegramChatId ? encryptSecret(next.telegramChatId) : null;
     alertRecovery.smsPhoneNumber = next.smsPhoneNumber ? encryptSecret(next.smsPhoneNumber) : null;
     alertRecovery.enableTwilioVoice = next.enableTwilioVoice;
+    alertRecovery.configurationVersion += 1;
+    const expectedRecovery = structuredClone(tenantRuntimes.current().alertRecovery);
+    const ownerUid = res.locals.auth.uid as string;
+    let persistedRuntime: DurableTenantRuntimeSnapshot | null;
+    try {
+      await checkpointTenantRuntime(ownerUid);
+      persistedRuntime = await (await tenantRuntimeRepository()).load(ownerUid);
+    } catch (error) {
+      tenantRuntimes.current().hydrated = false;
+      res.locals.tenantRuntimeCheckpointed = true;
+      throw error;
+    }
+    res.locals.tenantRuntimeCheckpointed = true;
+    if (!alertRecoveryMatches(persistedRuntime?.alertRecovery, expectedRecovery)) {
+      if (persistedRuntime?.alertRecovery && alertRecoveryReadable({
+        ...persistedRuntime.alertRecovery,
+        configurationVersion: persistedRuntime.alertRecovery.configurationVersion ?? 0,
+      })) {
+        tenantRuntimes.current().alertRecovery = {
+          ...structuredClone(persistedRuntime.alertRecovery),
+          configurationVersion: persistedRuntime.alertRecovery.configurationVersion ?? 0,
+        };
+      } else {
+        tenantRuntimes.current().alertRecovery = {
+          configurationVersion: 0,
+          webhookUrl: null,
+          telegramBotToken: null,
+          telegramChatId: null,
+          smsPhoneNumber: null,
+          enableTwilioVoice: false,
+        };
+      }
+      return res.status(409).json({
+        ok: false,
+        error: 'Alert configuration changed concurrently. Reload it and try again.',
+      });
+    }
     res.json({
       ok: true,
       webhookConfigured: Boolean(next.webhookUrl),
@@ -2755,15 +2998,17 @@ async function startServer() {
       smsPhonePreview: redactPhoneNumber(next.smsPhoneNumber),
       voiceEnabled: next.enableTwilioVoice,
     });
-  });
+  }));
 
   app.post('/api/v2/alerts/dispatch', asyncRoute(async (req, res) => {
     const ownerUid = res.locals.auth.uid as string;
     if (!consumeAlertDispatchQuota(ownerUid)) {
       return res.status(429).json({ ok: false, error: 'Alert dispatch limit reached. Try again shortly.' });
     }
+    let idempotencyKey: string;
     let dispatch: ReturnType<typeof validateAlertDispatch>;
     try {
+      idempotencyKey = validateAlertIdempotencyKey(req.header('Idempotency-Key'));
       dispatch = validateAlertDispatch(req.body || {});
     } catch (error) {
       return res.status(400).json({
@@ -2771,101 +3016,84 @@ async function startServer() {
         error: error instanceof Error ? error.message : 'Alert dispatch is invalid.',
       });
     }
-    const channels = decryptedAlertChannels();
-    const { severity, accountName, message, escalationStage } = dispatch;
-    const text = `[ProGuard ${severity.toUpperCase()}] ${accountName ? `${accountName}: ` : ''}${message}`;
-    const results: Record<string, boolean> = {};
-
-    if (channels.webhookUrl) {
-      try {
-        const validatedWebhook = validateAlertConfigPatch(
-          { webhookUrl: channels.webhookUrl },
-          process.env.PROGUARD_ALERT_WEBHOOK_HOSTS
-        ).webhookUrl;
-        const r = await fetch(String(validatedWebhook), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: text, severity, accountName, message, ts: new Date().toISOString() }),
-          signal: AbortSignal.timeout(5_000),
-        });
-        results.webhook = r.ok;
-      } catch {
-        results.webhook = false;
-      }
+    let durableConfig: Awaited<ReturnType<typeof loadDurableAlertConfig>>;
+    try {
+      durableConfig = await loadDurableAlertConfig(ownerUid);
+    } catch (error) {
+      return res.status(503).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Alert configuration is unavailable.',
+      });
     }
-
-    if (channels.telegramBotToken && channels.telegramChatId) {
-      try {
-        const r = await fetch(
-          `https://api.telegram.org/bot${channels.telegramBotToken}/sendMessage`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: channels.telegramChatId, text }),
-            signal: AbortSignal.timeout(5_000),
-          }
-        );
-        results.telegram = r.ok;
-      } catch {
-        results.telegram = false;
-      }
+    const deliveryChannels = configuredAlertChannels(durableConfig.channels, dispatch);
+    if (deliveryChannels.length === 0) {
+      return res.status(409).json({ ok: false, error: 'No delivery channel is configured for this alert.' });
     }
-
-    const twSid = process.env.TWILIO_ACCOUNT_SID;
-    const twTok = process.env.TWILIO_AUTH_TOKEN;
-    const twFrom = process.env.TWILIO_FROM_NUMBER;
-    if (
-      twSid &&
-      twTok &&
-      twFrom &&
-      channels.smsPhoneNumber &&
-      (escalationStage === 'sms' || escalationStage === 'call' || severity === 'critical')
-    ) {
-      try {
-        const authHdr = 'Basic ' + Buffer.from(`${twSid}:${twTok}`).toString('base64');
-        const params = new URLSearchParams({
-          To: channels.smsPhoneNumber,
-          From: twFrom,
-          Body: text.slice(0, 320),
-        });
-        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Messages.json`, {
-          method: 'POST',
-          headers: { Authorization: authHdr, 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: params.toString(),
-          signal: AbortSignal.timeout(5_000),
-        });
-        results.twilioSms = r.ok;
-      } catch {
-        results.twilioSms = false;
-      }
+    if (deliveryChannels.some((channel) => channel === 'twilioSms' || channel === 'twilioVoice')
+      && !(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER)) {
+      return res.status(503).json({ ok: false, error: 'Twilio provider credentials are not configured.' });
     }
-
-    if (twSid && twTok && twFrom && channels.smsPhoneNumber
-      && channels.enableTwilioVoice && escalationStage === 'call') {
-      try {
-        const authHdr = 'Basic ' + Buffer.from(`${twSid}:${twTok}`).toString('base64');
-        const spokenText = text.slice(0, 280).replace(/[<>&"']/g, (character) => ({
-          '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;',
-        })[character] || character);
-        const params = new URLSearchParams({
-          To: channels.smsPhoneNumber,
-          From: twFrom,
-          Twiml: `<Response><Say>${spokenText}</Say></Response>`,
-        });
-        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Calls.json`, {
-          method: 'POST',
-          headers: { Authorization: authHdr, 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: params.toString(),
-          signal: AbortSignal.timeout(5_000),
-        });
-        results.twilioVoice = r.ok;
-      } catch {
-        results.twilioVoice = false;
+    const delivery = createAlertDeliveryMessage({
+      ownerUid,
+      idempotencyKey,
+      request: dispatch,
+      channels: deliveryChannels,
+      configurationVersion: durableConfig.configurationVersion,
+      timestamp: new Date().toISOString(),
+    });
+    let queued: AlertDeliveryMessage;
+    try {
+      queued = await (await alertOutboxRepository()).enqueue(delivery);
+    } catch (error) {
+      if (error instanceof AlertIdempotencyConflictError) {
+        return res.status(409).json({ ok: false, error: 'Idempotency key was already used for another alert.' });
       }
+      throw error;
     }
+    if (queued.status === 'PENDING') {
+      void processAlertDelivery(ownerUid, queued.id).catch((error) => {
+        structuredLog('WARN', 'alert_delivery_immediate_attempt_failed', {
+          ownerHash: runtimeOwnerHash(ownerUid),
+          deliveryId: queued.id,
+          errorMessage: error instanceof Error ? error.message.slice(0, 300) : 'Unknown error',
+        });
+      });
+    }
+    const queuedForWork = queued.status === 'PENDING' || queued.status === 'PROCESSING';
+    res.status(queuedForWork ? 202 : 200).json({
+      ok: true,
+      queued: queuedForWork,
+      delivery: {
+        id: queued.id,
+        status: queued.status,
+        attempts: queued.attempts,
+        channels: queued.channels,
+        deliveredChannels: queued.deliveredChannels,
+        createdAt: queued.createdAt,
+      },
+    });
+  }));
 
-    const anySent = Object.values(results).some(Boolean);
-    res.json({ ok: true, delivered: anySent, channels: results });
+  app.get('/api/v2/alerts/deliveries/:id', asyncRoute(async (req, res) => {
+    const id = String(req.params.id || '');
+    if (!/^alert:[a-f0-9]{64}$/.test(id)) {
+      return res.status(400).json({ ok: false, error: 'Invalid alert delivery ID.' });
+    }
+    const delivery = await (await alertOutboxRepository()).find(res.locals.auth.uid as string, id);
+    if (!delivery) return res.status(404).json({ ok: false, error: 'Alert delivery not found.' });
+    res.json({
+      ok: true,
+      delivery: {
+        id: delivery.id,
+        status: delivery.status,
+        attempts: delivery.attempts,
+        channels: delivery.channels,
+        deliveredChannels: delivery.deliveredChannels,
+        lastError: delivery.lastError,
+        createdAt: delivery.createdAt,
+        updatedAt: delivery.updatedAt,
+      },
+    });
   }));
 
   // 5-Step Multi-Broker Adapter Conformance Suite (supports ALL 8 adapters)
