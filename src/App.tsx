@@ -633,7 +633,7 @@ function ProGuardApp() {
 
   const fetchImmutableAuditLog = useCallback(async () => {
     try {
-      const resp = await apiFetch('/api/audit-log');
+      const resp = await apiFetch('/api/v2/audit-log');
       if (!resp.ok) return;
       const d = (await resp.json()) as {
         ok?: boolean;
@@ -669,7 +669,7 @@ function ProGuardApp() {
       source?: ImmutableAuditEntry['source'];
     }) => {
       try {
-        const resp = await apiFetch('/api/audit-log', {
+        const resp = await apiFetch('/api/v2/audit-log', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(input),

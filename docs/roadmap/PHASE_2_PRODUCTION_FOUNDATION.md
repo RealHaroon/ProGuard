@@ -124,6 +124,17 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Keep direct browser access to the containing runtime snapshot denied by Firestore rules.
 - [x] Test persisted policy recovery, owner isolation, invalid snapshots, and runtime-route selection.
 
+### Milestone 12: Immutable Tenant Audit Authority
+
+- [x] Replace the production shared-file audit chain with owner-scoped Firestore entries and chain heads.
+- [x] Serialize concurrent appends transactionally through each owner's head document.
+- [x] Preserve SHA-256 sequence, previous-hash, and content-hash verification.
+- [x] Maintain trusted chain totals for blocked overrides and estimated losses prevented.
+- [x] Expose audit reads, appends, and verification through authenticated `/api/v2/audit-log` endpoints.
+- [x] Mark all browser-submitted events as client-originated while retaining trusted server sources internally.
+- [x] Deny direct browser access to immutable entries and chain-head documents.
+- [x] Test owner isolation, append ordering, summary projection, invalid heads, and tamper detection.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

@@ -77,3 +77,4 @@ Fill-driven production balances, positions, and risk status are documented in [A
 Process-local broker, watchdog, cloud-enforcer, and private event state is partitioned as described in [Tenant Runtime Isolation](./docs/architecture/PHASE_2_TENANT_RUNTIME_ISOLATION.md).
 Firestore snapshots, encrypted recovery metadata, and distributed safety-worker leases are described in [Durable Runtime Coordination](./docs/architecture/PHASE_2_DURABLE_RUNTIME_COORDINATION.md).
 Owner-scoped template catalogs, account bindings, and session locks are described in [Tenant Risk-Policy Authority](./docs/architecture/PHASE_2_TENANT_RISK_POLICY.md).
+Transactional owner-scoped discipline records and tamper verification are described in [Immutable Tenant Audit Authority](./docs/architecture/PHASE_2_IMMUTABLE_AUDIT_AUTHORITY.md).

@@ -66,6 +66,11 @@ import { registerAccountRoutes } from './server/routes/accountRoutes.ts';
 import { ServiceTelemetry, structuredLog } from './server/observability.ts';
 import { getAdminFirestore } from './server/firebaseAdmin.ts';
 import {
+  FirebaseAuditRepository,
+  type AuditAppendInput,
+  type AuditChainSummary,
+} from './server/repositories/firebaseAuditRepository.ts';
+import {
   FirebaseTenantRuntimeRepository,
   TenantRuntimeVersionConflictError,
   type DurableBrokerRecovery,
@@ -187,21 +192,7 @@ function computeServerAuditHash(
   return crypto.createHash('sha256').update(`${prevHash}|${canonical}`, 'utf8').digest('hex');
 }
 
-function appendServerAuditEntry(input: {
-  category: ImmutableAuditCategory;
-  outcome: ImmutableAuditOutcome;
-  action: string;
-  reason: string;
-  accountName?: string;
-  firm?: string;
-  symbol?: string;
-  side?: 'buy' | 'sell';
-  qty?: number;
-  estimatedSavedUsd?: number;
-  latencyUs?: number;
-  source: ImmutableAuditEntry['source'];
-  timestampIso?: string;
-}): ImmutableAuditEntry {
+function appendLegacyServerAuditEntry(input: AuditAppendInput): ImmutableAuditEntry {
   const list = durableState.immutableAuditLog;
   const prevHash = list.length > 0 ? list[list.length - 1].hash : AUDIT_GENESIS_HASH;
   const seq = list.length;
@@ -236,7 +227,7 @@ function appendServerAuditEntry(input: {
   return full;
 }
 
-function verifyServerAuditChain(): { valid: boolean; brokenIndex: number | null; headHash: string } {
+function verifyLegacyServerAuditChain(): { valid: boolean; brokenIndex: number | null; headHash: string } {
   const list = durableState.immutableAuditLog;
   let prev = AUDIT_GENESIS_HASH;
   for (let i = 0; i < list.length; i += 1) {
@@ -251,8 +242,8 @@ function verifyServerAuditChain(): { valid: boolean; brokenIndex: number | null;
   return { valid: true, brokenIndex: null, headHash: prev };
 }
 
-if (durableState.immutableAuditLog.length === 0) {
-  appendServerAuditEntry({
+if (DEMO_MODE && durableState.immutableAuditLog.length === 0) {
+  appendLegacyServerAuditEntry({
     category: 'session',
     outcome: 'info',
     action: 'Cloud Risk Infrastructure Initialized',
@@ -493,6 +484,7 @@ function validRiskAccountId(value: unknown): boolean {
 }
 
 let tenantRuntimeRepositoryPromise: Promise<FirebaseTenantRuntimeRepository> | null = null;
+let auditRepositoryPromise: Promise<FirebaseAuditRepository> | null = null;
 const tenantRuntimeHydrations = new Map<string, Promise<void>>();
 const tenantRuntimeCheckpoints = new Map<string, Promise<void>>();
 const tenantRuntimeCheckpointTimes = new Map<string, number>();
@@ -514,6 +506,48 @@ async function tenantRuntimeRepository(): Promise<FirebaseTenantRuntimeRepositor
       });
   }
   return tenantRuntimeRepositoryPromise;
+}
+
+async function auditRepository(): Promise<FirebaseAuditRepository> {
+  if (!auditRepositoryPromise) {
+    auditRepositoryPromise = getAdminFirestore()
+      .then((firestore) => new FirebaseAuditRepository(firestore))
+      .catch((error) => {
+        auditRepositoryPromise = null;
+        throw error;
+      });
+  }
+  return auditRepositoryPromise;
+}
+
+function legacyAuditSummary(): AuditChainSummary {
+  const blockedOverrides = durableState.immutableAuditLog.filter(
+    (entry) => entry.category === 'blocked_override' || entry.outcome === 'saved'
+  );
+  return {
+    totalCount: durableState.immutableAuditLog.length,
+    blockedOverridesCount: blockedOverrides.length,
+    totalSavedUsd: Math.round(blockedOverrides.reduce(
+      (sum, entry) => sum + (entry.estimatedSavedUsd || 0), 0
+    ) * 100) / 100,
+    headHash: durableState.immutableAuditHeadHash,
+  };
+}
+
+async function appendOwnerAuditEntry(ownerUid: string, input: AuditAppendInput): Promise<{
+  entry: ImmutableAuditEntry;
+  summary: AuditChainSummary;
+}> {
+  if (DEMO_MODE) {
+    const entry = appendLegacyServerAuditEntry(input);
+    return { entry, summary: legacyAuditSummary() };
+  }
+  return (await auditRepository()).append(ownerUid, input);
+}
+
+async function appendServerAuditEntry(input: AuditAppendInput): Promise<ImmutableAuditEntry> {
+  const ownerUid = tenantRuntimes.current().ownerUid;
+  return (await appendOwnerAuditEntry(ownerUid, input)).entry;
 }
 
 function recoveryEnvelopeReadable(recovery: DurableBrokerRecovery): boolean {
@@ -813,7 +847,7 @@ async function executeServerWatchdogFlatten(customReason?: string) {
   for (const res of tenantEventClients) {
     res.write(`data: ${eventPayload}\n\n`);
   }
-  appendServerAuditEntry({
+  await appendServerAuditEntry({
     category: 'cloud_enforcer',
     outcome: 'saved',
     action: 'Cloud Watchdog Auto-Flatten',
@@ -877,7 +911,7 @@ async function performCloudIndependentRiskSweep(manualTrigger: boolean): Promise
       };
       triggeredEvents.push(ev);
       cloudRuntime.events = [ev, ...cloudRuntime.events].slice(0, 40);
-      appendServerAuditEntry({
+      await appendServerAuditEntry({
         category: 'cloud_enforcer',
         outcome: 'saved',
         action: triggerName,
@@ -2087,7 +2121,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v2/risk-templates/save', (req, res) => {
+  app.post('/api/v2/risk-templates/save', asyncRoute(async (req, res) => {
     const { template, activeAccountIds } = (req.body || {}) as {
       template?: RiskTemplate;
       activeAccountIds?: string[];
@@ -2110,7 +2144,7 @@ async function startServer() {
         boundIds.length > 0 &&
         (riskSession.sessionLockStarted || boundIds.some((id) => activeSet.has(id)));
       if (lockedOnBound) {
-        appendServerAuditEntry({
+        await appendServerAuditEntry({
           category: 'blocked_override',
           outcome: 'saved',
           action: 'Blocked Mid-Session Template Edit',
@@ -2172,7 +2206,7 @@ async function startServer() {
     } else {
       riskTemplates.unshift(sanitized);
     }
-    appendServerAuditEntry({
+    await appendServerAuditEntry({
       category: 'template_lock',
       outcome: 'enforced',
       action: idx >= 0 ? 'Updated Risk Template' : 'Created Risk Template',
@@ -2180,9 +2214,9 @@ async function startServer() {
       source: 'cloud_enforcer',
     });
     res.json({ ok: true, template: sanitized, templates: riskTemplates });
-  });
+  }));
 
-  app.delete('/api/v2/risk-templates/:id', (req, res) => {
+  app.delete('/api/v2/risk-templates/:id', asyncRoute(async (req, res) => {
     const id = req.params.id;
     if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
       return res.status(400).json({ ok: false, error: 'Invalid template ID.' });
@@ -2193,7 +2227,7 @@ async function startServer() {
       .filter((b) => b.templateId === id)
       .map((b) => b.accountId);
     if (existing.lockWhenTradingStarts && boundIds.length > 0 && riskSession.sessionLockStarted) {
-      appendServerAuditEntry({
+      await appendServerAuditEntry({
         category: 'blocked_override',
         outcome: 'saved',
         action: 'Blocked Mid-Session Template Delete',
@@ -2215,9 +2249,9 @@ async function startServer() {
       templates: riskSession.templates,
       bindings: accountTemplateBindings,
     });
-  });
+  }));
 
-  app.post('/api/v2/risk-templates/apply', (req, res) => {
+  app.post('/api/v2/risk-templates/apply', asyncRoute(async (req, res) => {
     const { templateId, accountIds, activeAccountIds } = (req.body || {}) as {
       templateId?: string;
       accountIds?: string[];
@@ -2267,7 +2301,7 @@ async function startServer() {
     }
 
     if (appliedAccountIds.length > 0) {
-      appendServerAuditEntry({
+      await appendServerAuditEntry({
         category: 'template_lock',
         outcome: 'enforced',
         action: `Applied "${tpl.name}" to ${appliedAccountIds.length} account(s)`,
@@ -2276,7 +2310,7 @@ async function startServer() {
       });
     }
     if (blockedAccountIds.length > 0) {
-      appendServerAuditEntry({
+      await appendServerAuditEntry({
         category: 'blocked_override',
         outcome: 'saved',
         action: 'Blocked Mid-Session Template Swap',
@@ -2292,7 +2326,7 @@ async function startServer() {
       blockedAccountIds,
       bindings: accountTemplateBindings,
     });
-  });
+  }));
 
   app.post('/api/v2/risk-templates/unapply', (req, res) => {
     const { accountIds, activeAccountIds } = (req.body || {}) as {
@@ -2332,13 +2366,13 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v2/risk-templates/session-state', (req, res) => {
+  app.post('/api/v2/risk-templates/session-state', asyncRoute(async (req, res) => {
     const { locked, resetWindow } = (req.body || {}) as { locked?: boolean; resetWindow?: boolean };
     riskSession.sessionLockStarted = Boolean(locked);
     if (resetWindow || !locked) {
       riskSession.sessionStartMs = Date.now();
     }
-    appendServerAuditEntry({
+    await appendServerAuditEntry({
       category: locked ? 'template_lock' : 'session',
       outcome: locked ? 'enforced' : 'info',
       action: locked ? 'Mid-Session Template Lock Engaged' : 'Session Unlocked & Window Reset',
@@ -2352,31 +2386,39 @@ async function startServer() {
       sessionLockStarted: riskSession.sessionLockStarted,
       sessionStartMs: riskSession.sessionStartMs,
     });
-  });
+  }));
 
   // -------------------------------------------------------------------------
   // Append-Only SHA-256 Immutable Audit Log API (No Edit / No Delete Routes)
   // -------------------------------------------------------------------------
-  app.get('/api/audit-log', (_req, res) => {
-    const verify = verifyServerAuditChain();
-    const entries = [...durableState.immutableAuditLog].reverse();
-    const blockedOverrides = durableState.immutableAuditLog.filter(
-      (e) => e.category === 'blocked_override' || e.outcome === 'saved'
-    );
-    const totalSavedUsd = blockedOverrides.reduce((s, e) => s + (e.estimatedSavedUsd || 0), 0);
+  app.get('/api/v2/audit-log', asyncRoute(async (_req, res) => {
+    const ownerUid = res.locals.auth.uid as string;
+    if (DEMO_MODE) {
+      const verify = verifyLegacyServerAuditChain();
+      return res.json({
+        ok: true,
+        entries: [...durableState.immutableAuditLog].reverse(),
+        ...legacyAuditSummary(),
+        chainValid: verify.valid,
+        brokenIndex: verify.brokenIndex,
+      });
+    }
+    const repository = await auditRepository();
+    const [entries, summary, verify] = await Promise.all([
+      repository.list(ownerUid),
+      repository.summary(ownerUid),
+      repository.verify(ownerUid),
+    ]);
     res.json({
       ok: true,
       entries,
-      totalCount: durableState.immutableAuditLog.length,
-      blockedOverridesCount: blockedOverrides.length,
-      totalSavedUsd: Math.round(totalSavedUsd * 100) / 100,
-      headHash: verify.headHash,
+      ...summary,
       chainValid: verify.valid,
       brokenIndex: verify.brokenIndex,
     });
-  });
+  }));
 
-  app.post('/api/audit-log', (req, res) => {
+  app.post('/api/v2/audit-log', asyncRoute(async (req, res) => {
     const {
       category,
       outcome,
@@ -2389,7 +2431,6 @@ async function startServer() {
       qty,
       estimatedSavedUsd,
       latencyUs,
-      source,
     } = req.body || {};
 
     if (!action || !reason) {
@@ -2406,15 +2447,7 @@ async function startServer() {
       'system',
     ]);
     const validOutcomes = new Set<ImmutableAuditOutcome>(['saved', 'executed', 'blocked', 'enforced', 'info']);
-    const validSources = new Set<ImmutableAuditEntry['source']>([
-      'client_gate',
-      'cloud_enforcer',
-      'server_watchdog',
-      'rule_watcher',
-      'broker_adapter',
-    ]);
-
-    const entry = appendServerAuditEntry({
+    const { entry, summary } = await appendOwnerAuditEntry(res.locals.auth.uid as string, {
       category: validCategories.has(category) ? category : 'system',
       outcome: validOutcomes.has(outcome) ? outcome : 'info',
       action: String(action),
@@ -2426,27 +2459,29 @@ async function startServer() {
       qty: typeof qty === 'number' ? qty : undefined,
       estimatedSavedUsd: typeof estimatedSavedUsd === 'number' ? estimatedSavedUsd : undefined,
       latencyUs: typeof latencyUs === 'number' ? latencyUs : undefined,
-      source: validSources.has(source) ? source : 'client_gate',
+      source: 'client_gate',
     });
 
     res.json({
       ok: true,
       entry,
-      headHash: durableState.immutableAuditHeadHash,
-      totalCount: durableState.immutableAuditLog.length,
+      headHash: summary.headHash,
+      totalCount: summary.totalCount,
     });
-  });
+  }));
 
-  app.get('/api/audit-log/verify', (_req, res) => {
-    const verify = verifyServerAuditChain();
+  app.get('/api/v2/audit-log/verify', asyncRoute(async (_req, res) => {
+    const verify = DEMO_MODE
+      ? { ...verifyLegacyServerAuditChain(), count: durableState.immutableAuditLog.length }
+      : await (await auditRepository()).verify(res.locals.auth.uid as string);
     res.json({
       ok: true,
       valid: verify.valid,
       brokenIndex: verify.brokenIndex,
       headHash: verify.headHash,
-      count: durableState.immutableAuditLog.length,
+      count: verify.count,
     });
-  });
+  }));
 
   // -------------------------------------------------------------------------
   // Cloud-Independent Enforcement Daemon API
@@ -2547,7 +2582,7 @@ async function startServer() {
       terminalWasOffline: !nextConnected,
     };
     cloudRuntime.events = [ev, ...cloudRuntime.events].slice(0, 40);
-    appendServerAuditEntry({
+    await appendServerAuditEntry({
       category: 'cloud_enforcer',
       outcome: !nextConnected ? 'saved' : 'info',
       action: label,
@@ -3803,14 +3838,14 @@ async function startServer() {
     }
   });
 
-  app.post('/api/news-agents/pin-blackout', (req, res) => {
+  app.post('/api/news-agents/pin-blackout', asyncRoute(async (req, res) => {
     const { itemId } = (req.body || {}) as { itemId?: string };
     const found = durableState.newsAgents.items.find((i) => i.id === itemId);
     if (!found) {
       return res.status(404).json({ ok: false, error: 'News item not found.' });
     }
     found.pinnedAsBlackout = true;
-    appendServerAuditEntry({
+    await appendServerAuditEntry({
       category: 'rule_change',
       outcome: 'enforced',
       action: 'Pinned Breaking News Blackout Window',
@@ -3820,7 +3855,7 @@ async function startServer() {
     });
     saveDurableState(durableState);
     res.json({ ok: true, item: found });
-  });
+  }));
 
   app.post('/api/news-agents/clear', (_req, res) => {
     durableState.newsAgents.items = [];
@@ -3841,7 +3876,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/daily-ritual/lock', (req, res) => {
+  app.post('/api/daily-ritual/lock', asyncRoute(async (req, res) => {
     const body = (req.body || {}) as Partial<DailySessionRitualRecord>;
     const dateKey = String(body.dateKey || '').slice(0, 16);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
@@ -3885,7 +3920,7 @@ async function startServer() {
     };
 
     durableState.dailyRituals[dateKey] = record;
-    appendServerAuditEntry({
+    await appendServerAuditEntry({
       category: 'session',
       outcome: 'enforced',
       action:
@@ -3900,7 +3935,7 @@ async function startServer() {
     });
     saveDurableState(durableState);
     res.json({ ok: true, ritual: record });
-  });
+  }));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ ok: false, error: 'API route not found.' });

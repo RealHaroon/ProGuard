@@ -237,3 +237,13 @@ test('tenant runtime snapshots and distributed leases are server-only', async ()
   await assertFails(getDoc(lease));
   await assertFails(setDoc(lease, { ownerUid: OWNER, holderId: 'forged' }));
 });
+
+test('immutable audit entries and chain heads are server-only', async () => {
+  const db = auth(OWNER);
+  const entry = doc(db, `users/${OWNER}/immutableAudit/0000000000000000`);
+  const head = doc(db, `users/${OWNER}/auditChain/head`);
+  await assertFails(getDoc(entry));
+  await assertFails(setDoc(entry, { ownerUid: OWNER, seq: 0, hash: '0'.repeat(64) }));
+  await assertFails(getDoc(head));
+  await assertFails(setDoc(head, { ownerUid: OWNER, totalCount: 0, headHash: '0'.repeat(64) }));
+});

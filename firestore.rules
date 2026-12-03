@@ -282,6 +282,16 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
+
+      // The production immutable chain is server-authoritative. Authenticated
+      // clients use /api/v2/audit-log and never access chain storage directly.
+      match /immutableAudit/{entryId} {
+        allow read, write: if false;
+      }
+
+      match /auditChain/{documentId} {
+        allow read, write: if false;
+      }
     }
   }
 }
