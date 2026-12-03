@@ -66,14 +66,6 @@ export interface PersistedShareRecord {
   };
 }
 
-export interface AlertChannelSettings {
-  webhookUrl: string;
-  telegramBotToken: string;
-  telegramChatId: string;
-  smsPhoneNumber: string;
-  enableTwilioVoice: boolean;
-}
-
 export interface PersistedWatchdogEvent {
   id: string;
   ts: string;
@@ -175,7 +167,6 @@ export interface DurableAppState {
   ruleSnapshotHashes: Record<string, { hash: string; scannedAt: string; fetchedLive: boolean; sourceUrl?: string }>;
   ruleLastHourlySweepAt: string | null;
   ruleNextHourlySweepAt: string | null;
-  alertChannels: AlertChannelSettings;
   shares: Record<string, PersistedShareRecord>;
   communityPosts: PersistedCommunityPost[];
   supportTickets: PersistedSupportTicket[];
@@ -300,13 +291,6 @@ export function loadDurableState(): DurableAppState {
     ruleSnapshotHashes: {},
     ruleLastHourlySweepAt: null,
     ruleNextHourlySweepAt: null,
-    alertChannels: {
-      webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
-      telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
-      telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
-      smsPhoneNumber: '',
-      enableTwilioVoice: false,
-    },
     shares: {},
     communityPosts: [...DEFAULT_POSTS],
     supportTickets: [],
@@ -358,7 +342,17 @@ export function loadDurableState(): DurableAppState {
       : null;
     if (!sourceFile) return defaults;
     const raw = fs.readFileSync(sourceFile, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DurableAppState>;
+    const parsedRecord = JSON.parse(raw) as Record<string, unknown>;
+    for (const retiredKey of [
+      'alertChannels',
+      'riskTemplates',
+      'accountTemplateBindings',
+      'sessionLockStarted',
+      'sessionStartMs',
+    ]) {
+      delete parsedRecord[retiredKey];
+    }
+    const parsed = parsedRecord as Partial<DurableAppState>;
     return {
       ...defaults,
       ...parsed,
@@ -366,10 +360,6 @@ export function loadDurableState(): DurableAppState {
       ruleSnapshotHashes: parsed.ruleSnapshotHashes || {},
       ruleLastHourlySweepAt: parsed.ruleLastHourlySweepAt ?? null,
       ruleNextHourlySweepAt: parsed.ruleNextHourlySweepAt ?? null,
-      alertChannels: {
-        ...defaults.alertChannels,
-        ...(parsed.alertChannels || {}),
-      },
       shares: parsed.shares || {},
       communityPosts:
         Array.isArray(parsed.communityPosts) && parsed.communityPosts.length > 0

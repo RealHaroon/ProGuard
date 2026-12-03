@@ -135,6 +135,17 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Deny direct browser access to immutable entries and chain-head documents.
 - [x] Test owner isolation, append ordering, summary projection, invalid heads, and tamper detection.
 
+### Milestone 13: Tenant Alert-Channel Security
+
+- [x] Move webhook, Telegram, and phone destinations out of shared local state into owner-scoped runtime snapshots.
+- [x] Encrypt every tenant alert destination at rest with the production runtime encryption key.
+- [x] Expose configuration and dispatch only through authenticated `/api/v2/alerts` endpoints.
+- [x] Return configuration flags and a masked phone preview without returning stored credentials.
+- [x] Allow only HTTPS webhook hosts approved by ProGuard or the deployment operator.
+- [x] Validate Telegram credentials, E.164 phone numbers, severity, escalation stage, and message bounds.
+- [x] Apply per-owner dispatch rate limits and five-second provider timeouts.
+- [x] Test input validation, redaction, encrypted snapshot recovery, malformed envelopes, and tenant route selection.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

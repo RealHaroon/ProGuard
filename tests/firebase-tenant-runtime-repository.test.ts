@@ -51,6 +51,13 @@ function snapshot(ownerUid = 'owner-1'): Omit<DurableTenantRuntimeSnapshot, 'ver
       sessionLockStarted: true,
       sessionStartMs: 1,
     },
+    alertRecovery: {
+      webhookUrl: { iv: 'aa'.repeat(12), tag: 'bb'.repeat(16), ciphertext: 'cc' },
+      telegramBotToken: null,
+      telegramChatId: null,
+      smsPhoneNumber: { iv: '11'.repeat(12), tag: '22'.repeat(16), ciphertext: '33' },
+      enableTwilioVoice: false,
+    },
     updatedAt: '2026-12-02T00:00:00.000Z',
   };
 }
@@ -66,6 +73,8 @@ test('persists owner-scoped runtime snapshots with optimistic versions', async (
     accountId: 'account-1', templateId: 'tpl-owner-1', appliedAt: '2026-12-02T00:00:00.000Z',
   });
   assert.equal((await repository.load('owner-1'))?.riskPolicy?.sessionLockStarted, true);
+  assert.equal((await repository.load('owner-1'))?.alertRecovery?.webhookUrl?.ciphertext, 'cc');
+  assert.equal((await repository.load('owner-1'))?.alertRecovery?.smsPhoneNumber?.ciphertext, '33');
   assert.equal(await repository.load('owner-2'), null);
   await assert.rejects(() => repository.save(snapshot(), 0), TenantRuntimeVersionConflictError);
   assert.equal((await repository.save({ ...snapshot(), updatedAt: '2026-12-02T00:01:00.000Z' }, 1)).version, 2);
@@ -87,6 +96,17 @@ test('rejects malformed or oversized persisted risk policy state', async () => {
       ...saved.riskPolicy,
       bindings: Object.fromEntries(Array.from({ length: 1_001 }, (_, index) => [`account-${index}`, {}])),
     },
+  });
+  await assert.rejects(() => repository.load('owner-1'), /snapshot is invalid/);
+});
+
+test('rejects malformed encrypted alert recovery state', async () => {
+  const firestore = new FakeFirestore();
+  const repository = new FirebaseTenantRuntimeRepository(firestore);
+  const saved = await repository.save(snapshot(), 0);
+  firestore.documents.set('users/owner-1/runtime/tenant', {
+    ...saved,
+    alertRecovery: { ...saved.alertRecovery, webhookUrl: { iv: 'short', tag: 'bad', ciphertext: 'zz' } },
   });
   await assert.rejects(() => repository.load('owner-1'), /snapshot is invalid/);
 });

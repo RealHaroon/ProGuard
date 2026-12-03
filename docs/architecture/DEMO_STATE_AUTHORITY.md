@@ -15,7 +15,8 @@ This document defines which component owns each kind of state during the hardene
 | Simulated orders and positions | Express in-memory simulator plus UI projection | Restarting the server resets execution state. |
 | Broker sandbox session | Express process memory | Only explicitly permitted sandbox environments are available. |
 | Journal preferences and drafts | Browser local storage | Legacy `propguard_*` keys migrate to `proguard_*`. |
-| Demo templates, alerts, and audit events | `.proguard-server-state.json` | Local demo persistence only; not a production datastore. |
+| Risk templates and alert destinations | Owner-scoped Firestore runtime snapshot | Alert destinations are encrypted and never returned in full. |
+| Demo audit events | `.proguard-server-state.json` | Local demo persistence only; production audit chains use Firestore. |
 | Billing plan | Fixed demo profile | Plan selection is a preview and cannot grant entitlements. |
 
 ## Code Boundaries

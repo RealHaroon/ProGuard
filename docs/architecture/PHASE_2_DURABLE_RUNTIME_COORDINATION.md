@@ -8,7 +8,7 @@ Runtime routes hydrate the snapshot before handling a request. Successful mutati
 
 ## Credential Recovery
 
-Broker credentials remain AES-256-GCM encrypted in the durable recovery record. Production requires `PROGUARD_RUNTIME_ENCRYPTION_KEY`, supplied as 32-byte base64 or 64-character hex through the deployment secret manager. A development process without the key uses an ephemeral key and therefore cannot recover credentials after restart.
+Broker credentials and tenant alert destinations remain AES-256-GCM encrypted in the durable recovery record. Production requires `PROGUARD_RUNTIME_ENCRYPTION_KEY`, supplied as 32-byte base64 or 64-character hex through the deployment secret manager. A development process without the key uses an ephemeral key and therefore cannot recover credentials or alert destinations after restart.
 
 A restored network session is marked `reconnect_required`. ProGuard validates that stored credential envelopes can be decrypted but does not pretend the broker's TCP, WebSocket, or HTTP session survived a process restart. The session metadata endpoint reports recovery availability without returning credentials.
 

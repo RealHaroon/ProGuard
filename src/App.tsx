@@ -937,10 +937,10 @@ function ProGuardApp() {
         }
       })
       .catch(() => {});
-    apiFetch('/api/alerts/config')
+    apiFetch('/api/v2/alerts/config')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d && (d.webhookConfigured || d.telegramConfigured || d.smsPhoneNumber)) {
+        if (d && (d.webhookConfigured || d.telegramConfigured || d.smsConfigured)) {
           setExternalAlertsReady(true);
         }
       })
@@ -1414,7 +1414,7 @@ function ProGuardApp() {
           );
         }
         if (alertWebhookUrlRef.current || externalAlertsReady) {
-          void apiFetch('/api/alerts/dispatch', {
+          void apiFetch('/api/v2/alerts/dispatch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1569,7 +1569,7 @@ function ProGuardApp() {
             const smsKey = `${al.id}:sms`;
             if (!dispatchedEscalationsRef.current.has(smsKey)) {
               dispatchedEscalationsRef.current.add(smsKey);
-              void apiFetch('/api/alerts/dispatch', {
+              void apiFetch('/api/v2/alerts/dispatch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'sms' }),
@@ -1581,7 +1581,7 @@ function ProGuardApp() {
             const callKey = `${al.id}:call`;
             if (!dispatchedEscalationsRef.current.has(callKey)) {
               dispatchedEscalationsRef.current.add(callKey);
-              void apiFetch('/api/alerts/dispatch', {
+              void apiFetch('/api/v2/alerts/dispatch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ severity: al.severity, accountName: al.accountName, message: al.message, escalationStage: 'call' }),
@@ -3154,7 +3154,7 @@ function ProGuardApp() {
                 onSaveAlertWebhook={async (url, extra) => {
                   setAlertWebhookUrl(url);
                   try {
-                    const resp = await apiFetch('/api/alerts/config', {
+                    const resp = await apiFetch('/api/v2/alerts/config', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({

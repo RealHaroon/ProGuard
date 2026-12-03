@@ -1,9 +1,15 @@
+export interface DurableEncryptedSecret {
+  iv: string;
+  tag: string;
+  ciphertext: string;
+}
+
 export interface DurableBrokerRecovery {
   mode: string;
   accountSpec: string;
   accountId: number;
   baseUrl: string;
-  encryptedToken: { iv: string; tag: string; ciphertext: string } | null;
+  encryptedToken: DurableEncryptedSecret | null;
   connectedAt: string;
   transport: string;
   bindings: Array<{
@@ -14,7 +20,7 @@ export interface DurableBrokerRecovery {
     accountId: number;
     baseUrl: string;
     transport: string;
-    encryptedToken: { iv: string; tag: string; ciphertext: string } | null;
+    encryptedToken: DurableEncryptedSecret | null;
     connectedAt: string;
   }>;
 }
@@ -46,6 +52,13 @@ export interface DurableTenantRuntimeSnapshot {
     sessionLockStarted: boolean;
     sessionStartMs: number;
   };
+  alertRecovery?: {
+    webhookUrl: DurableEncryptedSecret | null;
+    telegramBotToken: DurableEncryptedSecret | null;
+    telegramChatId: DurableEncryptedSecret | null;
+    smsPhoneNumber: DurableEncryptedSecret | null;
+    enableTwilioVoice: boolean;
+  };
   updatedAt: string;
 }
 
@@ -73,6 +86,20 @@ function runtimePath(ownerUid: string): string {
 
 function leasePath(ownerUid: string, leaseName: string): string {
   return `users/${safeSegment(ownerUid, 'runtime owner')}/runtimeLeases/${safeSegment(leaseName, 'lease name')}`;
+}
+
+function validEncryptedSecret(value: unknown): boolean {
+  if (value === null) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const envelope = value as Record<string, unknown>;
+  return typeof envelope.iv === 'string'
+    && /^[a-f0-9]{24}$/i.test(envelope.iv)
+    && typeof envelope.tag === 'string'
+    && /^[a-f0-9]{32}$/i.test(envelope.tag)
+    && typeof envelope.ciphertext === 'string'
+    && envelope.ciphertext.length <= 8_192
+    && envelope.ciphertext.length % 2 === 0
+    && /^[a-f0-9]*$/i.test(envelope.ciphertext);
 }
 
 export class TenantRuntimeVersionConflictError extends Error {}
@@ -111,6 +138,14 @@ export class FirebaseTenantRuntimeRepository {
         || typeof value.riskPolicy.sessionLockStarted !== 'boolean'
         || !Number.isSafeInteger(value.riskPolicy.sessionStartMs)
         || value.riskPolicy.sessionStartMs < 0
+      ))
+      || (value.alertRecovery !== undefined && (
+        !value.alertRecovery
+        || !validEncryptedSecret(value.alertRecovery.webhookUrl)
+        || !validEncryptedSecret(value.alertRecovery.telegramBotToken)
+        || !validEncryptedSecret(value.alertRecovery.telegramChatId)
+        || !validEncryptedSecret(value.alertRecovery.smsPhoneNumber)
+        || typeof value.alertRecovery.enableTwilioVoice !== 'boolean'
       ))
       || typeof value.updatedAt !== 'string'
       || !Number.isFinite(Date.parse(value.updatedAt))

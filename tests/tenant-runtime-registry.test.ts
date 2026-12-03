@@ -46,6 +46,8 @@ test('limits runtime allocation to legacy runtime routes and the private event s
   assert.equal(requiresTenantRuntime('/v2/runtime/events/'), true);
   assert.equal(requiresTenantRuntime('/v2/risk-templates'), true);
   assert.equal(requiresTenantRuntime('/v2/risk-templates/apply'), true);
+  assert.equal(requiresTenantRuntime('/v2/alerts/config'), true);
+  assert.equal(requiresTenantRuntime('/v2/alerts/dispatch'), true);
   assert.equal(requiresTenantRuntime('/v2/accounts'), false);
   assert.equal(requiresTenantRuntime('/v2/paper-orders'), false);
 });
