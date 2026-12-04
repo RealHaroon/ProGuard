@@ -1,7 +1,8 @@
+import { paperFillRejection } from '../domain/paperRiskPolicy.ts';
 import crypto from 'node:crypto';
 import { applyPaperOrderEvent, type PaperOrder, type PaperOrderEvent } from '../domain/orderLifecycle.ts';
 import { createPaperExecutionMessage } from '../domain/orderOutbox.ts';
-import { applyPaperFill, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
+import { applyPaperFill, declinePaperFill, rejectUnsafeExit, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
 import {
   projectAccountFinancials,
   type AccountFinancialSource,
@@ -28,6 +29,11 @@ export interface AdminFirestoreLike {
     get(): Promise<FirestoreSnapshot>;
   };
   runTransaction<T>(handler: (transaction: FirestoreTransaction) => Promise<T>): Promise<T>;
+  collection?(path: string): {
+    orderBy(field: string, direction: 'desc'): {
+      limit(count: number): { get(): Promise<{ docs: FirestoreSnapshot[] }> };
+    };
+  };
   collectionGroup?(collectionId: string): any;
 }
 
@@ -87,6 +93,17 @@ export class FirebaseOrderRepository implements OrderRepository {
 
   private accountPath(ownerUid: string, accountId: string): string {
     return `users/${safeSegment(ownerUid, 'owner UID')}/accounts/${safeSegment(accountId, 'account ID')}`;
+  }
+
+  async recentOrders(ownerUid: string): Promise<PaperOrder[]> {
+    if (!this.firestore.collection) throw new Error('Paper order history is unavailable.');
+    const snapshot = await this.firestore.collection(`users/${safeSegment(ownerUid, 'owner UID')}/paperOrders`)
+      .orderBy('createdAt', 'desc').limit(25).get();
+    return snapshot.docs.map((doc) => {
+      const order = readOrder(doc, ownerUid);
+      if (!order) throw new Error('Missing stored order.');
+      return order;
+    });
   }
 
   async create(order: PaperOrder): Promise<PaperOrder> {
@@ -182,9 +199,18 @@ export class FirebaseOrderRepository implements OrderRepository {
           transaction.get(accountReference),
         ]);
         const position = readPosition(positionSnapshot, event.ownerUid);
-        fillResult = applyPaperFill(position, order, event);
         const account = accountSnapshot.exists ? accountSnapshot.data() : null;
-        if (!account || account.ownerId !== event.ownerUid) throw new Error('Trading account not found.');
+        if (account && account.ownerId !== event.ownerUid) throw new Error('Trading account ownership mismatch.');
+        fillResult = applyPaperFill(position, order, event);
+        const reason = rejectUnsafeExit(position, order, event)?.reason
+          ?? (account ? paperFillRejection(account, fillResult.fill) : 'Trading account no longer exists.');
+        if (reason || !account) {
+          const rejection = declinePaperFill(order, event, reason || 'Trading account no longer exists.');
+          const rejected = applyPaperOrderEvent(order, rejection);
+          transaction.set(orderReference, rejected);
+          transaction.create(eventReference, { ...rejection, sequence: rejected.version });
+          return rejected;
+        }
         accountProjection = projectAccountFinancials(
           account as unknown as AccountFinancialSource & {
             financialVersion?: unknown;

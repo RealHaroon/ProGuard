@@ -92,6 +92,7 @@ test('durable repository atomically persists transitions and rejects stale versi
     ddType: 'trailing_eod',
     status: 'protected',
     position: 0,
+    maxContracts: 3,
     avgPrice: 0,
     financialVersion: 0,
   });
@@ -151,7 +152,36 @@ test('durable repository atomically persists transitions and rejects stale versi
   await repository.appendEvent(fillEvent, progressed.version);
   assert.equal(firestore.documents.get('users/owner-1/accounts/account-1')?.financialVersion, 1);
   assert.equal((await repository.findPosition('owner-1', 'account-1', 'MNQ'))?.version, 1);
+  // A second distinct order passed the per-order limit, but both fills would hold four contracts.
+  const queued = await repository.create({
+    ...order(), id: 'order-2', idempotencyKey: 'second-order', state: 'ACKNOWLEDGED', approvedPrice: 21005,
+  });
+  const secondFill = { ...fillEvent, id: 'second-fill', orderId: queued.id };
+  const rejected = await repository.appendEvent(secondFill, queued.version);
+  assert.equal(rejected.state, 'REJECTED');
+  assert.match(rejected.rejectionReason || '', /position limit of 3/);
+  assert.deepEqual(await repository.appendEvent(secondFill, queued.version), rejected);
+  assert.equal(await repository.findFill('owner-1', secondFill.id), null);
+  assert.equal(firestore.documents.get('users/owner-1/accounts/account-1')?.financialVersion, 1);
+  assert.equal((await repository.findPosition('owner-1', 'account-1', 'MNQ'))?.quantity, 2);
   assert.equal(await repository.findPosition('other-owner', 'account-1', 'MNQ'), null);
+});
+
+test('a reduce-only fill against a flat position atomically records a rejection', async () => {
+  const firestore = new FakeFirestore();
+  const repository = new FirebaseOrderRepository(firestore);
+  const original = { ...order(), reduceOnly: true, state: 'ACKNOWLEDGED' as const, approvedPrice: 21000 };
+  await repository.create(original);
+  const event: PaperOrderEvent = {
+    id: 'unsafe-exit', orderId: original.id, ownerUid: original.ownerUid,
+    type: 'FILLED', occurredAt: original.createdAt, filledQuantity: original.quantity,
+  };
+  const rejected = await repository.appendEvent(event, original.version);
+  assert.equal(rejected.state, 'REJECTED');
+  assert.equal(rejected.filledQuantity, 0);
+  assert.deepEqual(await repository.appendEvent(event, original.version), rejected);
+  assert.equal(await repository.findFill(original.ownerUid, event.id), null);
+  assert.equal(await repository.findPosition(original.ownerUid, original.accountId, original.symbol), null);
 });
 
 test('durable outbox fails closed on a stored ownership mismatch', async () => {
@@ -176,4 +206,48 @@ test('durable outbox fails closed on a stored ownership mismatch', async () => {
     () => outbox.claim('owner-1', messageId, new Date('2026-11-30T12:00:00.000Z'), 30_000),
     /ownership mismatch/
   );
+});
+
+test('recent paper history is bounded, ordered, and scoped to the authenticated owner', async () => {
+  const stored = order();
+  const firestore = Object.assign(new FakeFirestore(), {
+    collection(path: string) {
+      assert.equal(path, 'users/owner-1/paperOrders');
+      return {
+        orderBy(field: string, direction: string) {
+          assert.equal(field, 'createdAt');
+          assert.equal(direction, 'desc');
+          return { limit(count: number) {
+            assert.equal(count, 25);
+            return { get: async () => ({ docs: [{ exists: true, data: () => ({ ...stored }) }] }) };
+          } };
+        },
+      };
+    },
+  });
+  const repository = new FirebaseOrderRepository(firestore);
+  assert.deepEqual(await repository.recentOrders('owner-1'), [stored]);
+  stored.ownerUid = 'another-user';
+  await assert.rejects(repository.recentOrders('owner-1'), /ownership mismatch/);
+  await assert.rejects(repository.recentOrders('invalid/path'), /Invalid owner UID/);
+});
+
+test('locking a partially filled account cancels only the outstanding quantity', async () => {
+  const firestore = new FakeFirestore();
+  firestore.documents.set('users/owner-1/accounts/account-1', {
+    ownerId: 'owner-1', symbol: 'MNQ', status: 'quarantined', position: 1, maxContracts: 3,
+  });
+  const repository = new FirebaseOrderRepository(firestore);
+  const partial = await repository.create({
+    ...order(), state: 'PARTIALLY_FILLED', filledQuantity: 1, approvedPrice: 21000, averageFillPrice: 21000,
+  });
+  const result = await repository.appendEvent({
+    id: 'remainder', orderId: partial.id, ownerUid: partial.ownerUid, type: 'FILLED',
+    occurredAt: partial.createdAt, filledQuantity: 2,
+  }, partial.version);
+  assert.equal(result.state, 'CANCELED');
+  assert.equal(result.filledQuantity, 1);
+  assert.equal(result.averageFillPrice, 21000);
+  assert.match(result.cancellationReason || '', /locked/);
+  assert.equal(await repository.findFill(partial.ownerUid, 'remainder'), null);
 });

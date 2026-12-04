@@ -125,8 +125,12 @@ export function evaluateCopierOrder(
 
   const results: CopierAccountResult[] = [];
   const updatedAccounts: TradingAccount[] = accounts.map((acct) => {
+    if (order.targetAccountIds && !order.targetAccountIds.includes(acct.id)) {
+      results.push({ accountId: acct.id, accountName: acct.accountName, decision: 'skip', qty: 0, reason: 'Excluded by copy group filter' });
+      return acct;
+    }
     if (order.isExit) {
-      if (acct.position === 0 || acct.position * direction > 0) {
+      if ((ROOT_MAP[acct.symbol] ?? acct.symbol) !== root || acct.position === 0 || acct.position * direction > 0) {
         results.push({
           accountId: acct.id,
           accountName: acct.accountName,
@@ -159,10 +163,6 @@ export function evaluateCopierOrder(
     }
 
     // Entry gate checks
-    if (order.targetAccountIds && !order.targetAccountIds.includes(acct.id)) {
-      results.push({ accountId: acct.id, accountName: acct.accountName, decision: 'skip', qty: 0, reason: 'Excluded by copy group filter' });
-      return acct;
-    }
     if (acct.status === 'closed') {
       results.push({ accountId: acct.id, accountName: acct.accountName, decision: 'block', qty: 0, reason: 'Account closed for session' });
       return acct;

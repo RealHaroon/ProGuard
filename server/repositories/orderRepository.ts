@@ -1,6 +1,6 @@
 import type { PaperOrder, PaperOrderEvent } from '../domain/orderLifecycle.ts';
 import { applyPaperOrderEvent } from '../domain/orderLifecycle.ts';
-import { applyPaperFill, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
+import { applyPaperFill, rejectUnsafeExit, type PaperFillRecord, type PaperPosition } from '../domain/paperPosition.ts';
 
 export interface OrderRepository {
   create(order: PaperOrder): Promise<PaperOrder>;
@@ -76,7 +76,14 @@ export class InMemoryOrderRepository implements OrderRepository {
     const isFill = event.type === 'PARTIALLY_FILLED' || event.type === 'FILLED';
     if (isFill && (event.filledQuantity ?? order.filledQuantity) > order.filledQuantity) {
       const positionKey = this.key(order.ownerUid, `${order.accountId}:${order.symbol}`);
-      const result = applyPaperFill(this.positions.get(positionKey) ?? null, order, event);
+      const position = this.positions.get(positionKey) ?? null;
+      const rejection = rejectUnsafeExit(position, order, event);
+      if (rejection) {
+        const rejected = applyPaperOrderEvent(order, rejection);
+        this.orders.set(orderKey, rejected);
+        return structuredClone(rejected);
+      }
+      const result = applyPaperFill(position, order, event);
       this.positions.set(positionKey, structuredClone(result.position));
       this.fills.set(this.key(order.ownerUid, result.fill.id), structuredClone(result.fill));
     }

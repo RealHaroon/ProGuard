@@ -503,6 +503,7 @@ function ProGuardApp() {
 
   const ledgerRef = useRef<LedgerEntryRecord[]>(ledger);
   const dropTimerRef = useRef<number | null>(null);
+  const localFlattenRequests = useRef(new Set<string>());
   const accountsRef = useRef<TradingAccount[]>(accounts);
   const firmRulesRef = useRef<FirmRuleRecord[]>(firmRules);
   const alertRulesRef = useRef<RiskAlertRule[]>(alertRules);
@@ -1068,7 +1069,20 @@ function ProGuardApp() {
       const newlyTriggered: TradingAccount[] = [];
       const newAlerts: AlertEscalationItem[] = [];
 
+      const requestLocalGuardFlatten = (acct: TradingAccount): TradingAccount => {
+        const key = JSON.stringify([user?.uid, acct.id]);
+        if (!localFlattenRequests.current.has(key)) {
+          localFlattenRequests.current.add(key);
+          setKillSwitchLocked(true);
+          void getBrokerConnector(acct.broker).flattenAll({ copierMode, localBridgeUrl, accountId: acct.id })
+            .then((result) => setBanner({ text: result.error || 'Verify the position at the workstation.', tone: 'warn' }));
+        }
+        totalEq += acct.state.equity;
+        totalDayStart += acct.state.dayStartBalance;
+        return { ...acct, status: 'emergency' };
+      };
       const updated = prevAccounts.map((acct) => {
+        if (acct.position === 0) localFlattenRequests.current.delete(JSON.stringify([user?.uid, acct.id]));
         const prevStatus = acct.status;
         const acctPx = tickPrices[acct.symbol] ?? (acct.symbol === 'NQ' ? nextPx : acct.avgPrice);
 
@@ -1083,6 +1097,7 @@ function ProGuardApp() {
             ((isLong && acctPx >= acct.takeProfit) || (!isLong && acctPx <= acct.takeProfit));
 
           if (hitSl || hitTp) {
+            if (copierMode === 'local') return requestLocalGuardFlatten(acct);
             const fillPx = hitSl ? acct.stopLoss! : acct.takeProfit!;
             const qty = Math.abs(acct.position);
             const realizedNet =
@@ -1151,6 +1166,7 @@ function ProGuardApp() {
           const tplGuard = evaluateTemplateTickGuard(acct, boundTpl, acctPx);
           const floatPnl = tplGuard.positionPnl;
           if (tplGuard.trigger) {
+            if (copierMode === 'local') return requestLocalGuardFlatten(acct);
             const qty = Math.abs(acct.position);
             const realizedNet = Math.round((floatPnl - 4.5) * 100) / 100;
             const newBal = Math.round((acct.state.balance + realizedNet) * 100) / 100;
@@ -1234,6 +1250,7 @@ function ProGuardApp() {
         }
 
         const res = riskService.evaluateTick(acct, acctPx);
+        if (copierMode === 'local' && res.triggeredAutoClose) return requestLocalGuardFlatten(acct);
         totalEq += res.updated.state.equity;
         totalDayStart += res.updated.state.dayStartBalance;
 
@@ -1542,14 +1559,14 @@ function ProGuardApp() {
           eodTriggeredDateRef.current = etDate;
           void handleFlattenAll();
           setBanner({
-            text: `Scheduled EOD Auto-Flatten executed at ${formatEtHmInPrefs(eodCutoffEt, { includeTz: true })}.`,
+            text: `Scheduled EOD flatten requested at ${formatEtHmInPrefs(eodCutoffEt, { includeTz: true })}.`,
             tone: 'warn',
           });
         }
       }
     }, 15_000);
     return () => window.clearInterval(t);
-  }, [eodFlattenEnabled, eodCutoffEt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [eodFlattenEnabled, eodCutoffEt, copierMode, localBridgeUrl, user]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Alert Escalation Timer (popup 0s -> push 15s -> sms 45s -> call 90s)
   const dispatchedEscalationsRef = useRef<Set<string>>(new Set());
@@ -1608,11 +1625,15 @@ function ProGuardApp() {
       // ignore if vibrate unsupported
     }
     setKillSwitchLocked(true);
-    await brokerExecutionRouter.flattenAll({
+    const result = await brokerExecutionRouter.flattenAll({
       copierMode,
       localBridgeUrl,
-      brokers: accountsRef.current.map((a) => a.broker),
+      targets: accountsRef.current.map((account) => ({ accountId: account.id, broker: account.broker })),
     });
+    if (!result.ok) {
+      setBanner({ text: result.error || 'Flatten was not confirmed. Verify open positions.', tone: 'bad' });
+      return;
+    }
     const elapsedUs = Math.round((performance.now() - t0) * 1000);
 
     setAccounts((prev) =>
@@ -1639,10 +1660,13 @@ function ProGuardApp() {
     });
   };
 
-  const handleFlattenSingle = (id: string) => {
+  const handleFlattenSingle = async (id: string) => {
     const target = accountsRef.current.find((a) => a.id === id);
-    if (target) {
-      void getBrokerConnector(target.broker).flattenAll({ copierMode, localBridgeUrl });
+    if (!target) return;
+    const result = await getBrokerConnector(target.broker).flattenAll({ copierMode, localBridgeUrl, accountId: id });
+    if (!result.ok) {
+      setBanner({ text: result.error || 'Flatten was not confirmed. Verify the position.', tone: 'bad' });
+      return;
     }
     setAccounts((prev) =>
       prev.map((a) => {
@@ -1667,6 +1691,10 @@ function ProGuardApp() {
     const now = Date.now();
     const target = accounts.find((a) => a.id === id);
     if (!target || target.position === 0 || target.status === 'closed') return;
+    if (copierMode === 'local') {
+      void handleFlattenSingle(id);
+      return;
+    }
 
     const exitPx = tickPrices[target.symbol] ?? (target.symbol === 'NQ' ? marketPrice : target.avgPrice);
     const qty = Math.abs(target.position);
@@ -2255,16 +2283,20 @@ function ProGuardApp() {
         copierMode,
         localBridgeUrl,
         legs: allowedLegs,
-      });
+      }, currentSymbolPrices[order.symbol]);
       void executionPromise.then((dispatchResult) => {
-        const confirmedAccountIds = new Set(dispatchResult.dispatches.map((dispatch) => dispatch.accountId));
-        const confirmedAccounts = accounts.map((account) =>
+        const confirmedAccountIds = new Set(dispatchResult.dispatches
+          .filter((dispatch) => dispatch.transport !== 'paper_order_api')
+          .map((dispatch) => dispatch.accountId));
+        const confirmedAccounts = accountsRef.current.map((account) =>
           confirmedAccountIds.has(account.id)
             ? updatedAccounts.find((updated) => updated.id === account.id) || account
             : account
         );
-        accountsRef.current = confirmedAccounts;
-        setAccounts(confirmedAccounts);
+        if (confirmedAccountIds.size) {
+          accountsRef.current = confirmedAccounts;
+          setAccounts(confirmedAccounts);
+        }
         if (user && user.emailVerified) {
           confirmedAccounts
             .filter((account) => confirmedAccountIds.has(account.id))
@@ -2274,7 +2306,12 @@ function ProGuardApp() {
           (dispatch) => dispatch.confirmation === 'simulated_fill'
         ).length;
         const acknowledgedCount = dispatchResult.dispatches.length - simulatedCount;
-        if (!dispatchResult.ok) {
+        if (dispatchResult.pending?.length) {
+          setBanner({
+            text: `${dispatchResult.dispatches.length} confirmed, ${dispatchResult.failures?.length || 0} failed, ${dispatchResult.pending.length} awaiting confirmation. ${dispatchResult.copierMode === 'local' ? 'Verify workstation positions before resubmitting.' : 'Check recent paper orders before resubmitting.'}`,
+            tone: 'warn',
+          });
+        } else if (!dispatchResult.ok) {
           const failedCount = dispatchResult.failures?.length || allowedLegs.length;
           setBanner({
             text: dispatchResult.partial
@@ -2360,7 +2397,9 @@ function ProGuardApp() {
     // If exit closed trades, append verified trade records sequentially for every filled follower into the SHA-256 ledger
     if (order.isExit && executionPromise) {
       void executionPromise.then((dispatchResult) => {
-        const confirmedAccountIds = new Set(dispatchResult.dispatches.map((dispatch) => dispatch.accountId));
+        const confirmedAccountIds = new Set(dispatchResult.dispatches
+          .filter((dispatch) => dispatch.transport !== 'paper_order_api')
+          .map((dispatch) => dispatch.accountId));
         const filledExits = results.filter(
           (r) => confirmedAccountIds.has(r.accountId)
             && (r.decision === 'allow' || r.decision === 'reduce')
@@ -3257,6 +3296,7 @@ function ProGuardApp() {
 
             {activeTab === 'copier' && (
               <CopierView
+                ownerUid={user?.emailVerified ? user.uid : undefined}
                 accounts={accounts}
                 ledger={ledger}
                 marketPrice={marketPrice}
@@ -3289,7 +3329,7 @@ function ProGuardApp() {
                 onSendToCopier={(symbol, side, qty, stopTicks, setup) => {
                   const spec = getInstrumentSpec(symbol);
                   handleExecuteMasterOrder({
-                    id: `ord-tk-${Date.now()}`,
+                    id: `ord-tk-${crypto.randomUUID()}`,
                     symbol,
                     side,
                     qty,

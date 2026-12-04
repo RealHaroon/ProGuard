@@ -19,11 +19,13 @@ export interface PaperOrder {
   side: PaperOrderSide;
   quantity: number;
   requestedPrice: number;
+  reduceOnly?: boolean;
   approvedPrice?: number;
   filledQuantity: number;
   averageFillPrice?: number;
   state: PaperOrderState;
   rejectionReason?: string;
+  cancellationReason?: string;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -102,6 +104,7 @@ export function applyPaperOrderEvent(order: PaperOrder, event: PaperOrderEvent):
   };
   if (event.type === 'RISK_APPROVED') updated.approvedPrice = event.price;
   if (averageFillPrice !== undefined) updated.averageFillPrice = averageFillPrice;
+  if (event.type === 'CANCELED' && event.reason) updated.cancellationReason = event.reason;
   if (event.type === 'REJECTED') updated.rejectionReason = event.reason || 'Order rejected.';
   return updated;
 }

@@ -50,8 +50,8 @@ export function validateOrderInput(body: unknown): ValidationResult<ValidatedOrd
   const qty = positiveQuantity(input.qty);
   if (!qty.ok) return qty;
   const copierMode = input.copierMode ?? 'cloud';
-  if (copierMode !== 'cloud' && copierMode !== 'local') {
-    return { ok: false, error: "copierMode must be 'cloud' or 'local'." };
+  if (copierMode !== 'cloud') {
+    return { ok: false, error: 'The cloud executor only accepts cloud orders.' };
   }
   return {
     ok: true,

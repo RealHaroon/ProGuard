@@ -28,6 +28,23 @@ export interface PaperFillRecord {
   occurredAt: string;
 }
 
+export function declinePaperFill(order: PaperOrder, event: PaperOrderEvent, reason: string): PaperOrderEvent {
+  return {
+    id: event.id, orderId: order.id, ownerUid: order.ownerUid, occurredAt: event.occurredAt,
+    type: order.filledQuantity > 0 ? 'CANCELED' : 'REJECTED', reason,
+  };
+}
+
+export function rejectUnsafeExit(
+  position: PaperPosition | null, order: PaperOrder, event: PaperOrderEvent
+): PaperOrderEvent | null {
+  if (!order.reduceOnly) return null;
+  const held = position?.quantity ?? 0;
+  const delta = (event.filledQuantity ?? order.filledQuantity) - order.filledQuantity;
+  if (Math.abs(held) >= delta && (order.side === 'buy' ? held < 0 : held > 0)) return null;
+  return declinePaperFill(order, event, 'Exit would open or reverse the stored position.');
+}
+
 export function applyPaperFill(
   current: PaperPosition | null,
   order: PaperOrder,

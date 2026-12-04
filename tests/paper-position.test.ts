@@ -88,3 +88,20 @@ test('partial fills preserve a weighted average and emit one record per incremen
   assert.equal(position?.appliedFillIds.length, 2);
   assert.equal(order.averageFillPrice, 21_020);
 });
+
+test('reduce-only exits close held contracts and reject excess quantity at fill time', async () => {
+  const orders = new InMemoryOrderRepository();
+  const service = new PaperOrderService(orders);
+  const fill = async (overrides: Partial<ReceivePaperOrderInput>) => {
+    let order = await service.receive(input(overrides));
+    order = await service.transition(order, 'SENT');
+    order = await service.transition(order, 'ACKNOWLEDGED');
+    return service.transition(order, 'FILLED', undefined, order.quantity);
+  };
+  await fill({});
+  const exit = { reduceOnly: true, side: 'sell' as const };
+  assert.equal((await fill({ ...exit, quantity: 3, idempotencyKey: 'oversize' })).state, 'REJECTED');
+  assert.equal((await fill({ ...exit, quantity: 2, idempotencyKey: 'close' })).state, 'FILLED');
+  assert.equal((await fill({ ...exit, quantity: 1, idempotencyKey: 'again' })).state, 'REJECTED');
+  assert.equal((await orders.findPosition('owner-1', 'account-1', 'MNQ'))?.quantity, 0);
+});

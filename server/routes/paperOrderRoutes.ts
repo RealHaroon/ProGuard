@@ -1,3 +1,4 @@
+import { paperAccountLocked } from '../domain/paperRiskPolicy.ts';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { isFuturesPaperSessionOpen } from '../domain/futuresSession.ts';
 import type { PaperOrder } from '../domain/orderLifecycle.ts';
@@ -115,13 +116,14 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
       return res.status(422).json({ ok: false, error: 'Order symbol does not match the trading account instrument.' });
     }
     const maxQuantity = Math.min(100, typeof account.maxContracts === 'number' ? account.maxContracts : NaN);
-    const killSwitchLocked = !['protected', 'warning'].includes(String(account.status));
+    const killSwitchLocked = paperAccountLocked(account.status);
     const nowMs = Date.now();
     let order = await service.receive({
       ownerUid,
       idempotencyKey,
       accountId: validated.value.accountId,
-      symbol: validated.value.symbol,
+      symbol: account.symbol.toUpperCase(),
+      reduceOnly: validated.value.reduceOnly,
       side: validated.value.side,
       quantity: validated.value.quantity,
       requestedPrice: validated.value.requestedPrice,
@@ -143,7 +145,8 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
     }
     const safeOrder = apiOrder(order);
     eventBus.publish(ownerUid, { type: 'paper_order_updated', order: safeOrder, quoteSource: quote.source });
-    res.status(order.state === 'REJECTED' ? 422 : 202).json({ ok: order.state !== 'REJECTED', order: safeOrder });
+    const accepted = order.state !== 'REJECTED' && order.state !== 'CANCELED';
+    res.status(accepted ? 202 : 422).json({ ok: accepted, order: safeOrder });
   }));
 
   app.post('/api/v2/paper-orders/:orderId/reconcile', asyncRoute(async (req, res) => {
@@ -158,6 +161,13 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
     const safeOrder = apiOrder(order);
     eventBus.publish(ownerUid, { type: 'paper_order_updated', order: safeOrder });
     res.json({ ok: true, order: safeOrder });
+  }));
+
+  app.get('/api/v2/paper-orders', asyncRoute(async (_req, res) => {
+    const uid = authenticatedUid(res);
+    const { repository } = await resources();
+    const orders = await repository.recentOrders(uid);
+    res.set('Cache-Control', 'no-store').json({ ok: true, orders: orders.map(apiOrder) });
   }));
 
   app.get('/api/v2/paper-orders/:orderId', asyncRoute(async (req, res) => {

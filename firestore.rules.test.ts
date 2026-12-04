@@ -5,6 +5,10 @@ import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { createAlertDeliveryMessage } from './server/domain/alertOutbox.ts';
 import { FirebaseAlertOutboxRepository } from './server/repositories/firebaseAlertOutboxRepository.ts';
+import { PaperOrderService } from './server/services/paperOrderService.ts';
+import { PaperOrderReconciliationWorker } from './server/services/paperOrderReconciliationWorker.ts';
+import { FirebaseOrderRepository } from './server/repositories/firebaseOrderRepository.ts';
+import { FirebaseOrderOutboxRepository } from './server/repositories/firebaseOrderOutboxRepository.ts';
 import { AlertDeliveryWorker } from './server/services/alertDeliveryWorker.ts';
 import { after, before, test } from 'node:test';
 import {
@@ -143,6 +147,45 @@ test('a fresh alert worker recovers only the unconfirmed channel after lease exp
   assert.deepEqual(final?.deliveredChannels, ['webhook', 'telegram']);
   assert.equal(await worker.process(owner, job.id), null);
   assert.deepEqual(sends, ['telegram']);
+});
+
+test('a paper fill survives reconnect and a repeated submission leaves one position update', async (t) => {
+  assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'Run with npm run test:rules');
+  const owner = `paper-${randomUUID()}`;
+  const path = `users/${owner}/accounts/sim`;
+  await seed(path, { ...account(owner), symbol: 'MNQ', pointValue: 2, position: 0 });
+  const app = initializeApp({ projectId: PROJECT_ID }, randomUUID());
+  t.after(() => deleteApp(app));
+  const db = getFirestore(app);
+  const orders = new FirebaseOrderRepository(db);
+  const service = new PaperOrderService(orders);
+  const nowMs = Date.now();
+  const input = {
+    ownerUid: owner, accountId: 'sim', idempotencyKey: 'reconnect-order', symbol: 'MNQ',
+    side: 'buy' as const, quantity: 2, requestedPrice: 21000, quotePrice: 21000,
+    quoteTimestampMs: nowMs, nowMs, maxQuantity: 5, maxQuoteAgeMs: 2000,
+    maxPriceDeviationBps: 10, killSwitchLocked: false, sessionOpen: true,
+  };
+  const submitted = await service.receive(input);
+  const worker = new PaperOrderReconciliationWorker(orders, new FirebaseOrderOutboxRepository(db));
+  assert.equal((await worker.process(owner, `execute:${submitted.id}`))?.state, 'FILLED');
+  const fresh = new FirebaseOrderRepository(db);
+  const retried = await new PaperOrderService(fresh).receive(input);
+  assert.equal(retried.id, submitted.id);
+  assert.equal(retried.state, 'FILLED');
+  assert.deepEqual((await fresh.recentOrders(owner)).map(order => order.id), [submitted.id]);
+  const snapshot = await assertSucceeds(getDoc(doc(auth(owner), path)));
+  assert.equal(snapshot.data()?.position, 2);
+  assert.equal(snapshot.data()?.financialVersion, 1);
+  const competing = await Promise.all(['order-a', 'order-b'].map(idempotencyKey =>
+    service.receive({ ...input, idempotencyKey })
+  ));
+  const outcomes = await Promise.all(competing.map(order => worker.process(owner, `execute:${order.id}`)));
+  assert.deepEqual(outcomes.map(order => order?.state).sort(), ['FILLED', 'REJECTED']);
+  const afterRace = await getDoc(doc(auth(owner), path));
+  assert.equal(afterRace.data()?.position, 4);
+  assert.equal(afterRace.data()?.financialVersion, 2);
+  await assertFails(getDoc(doc(auth(OTHER), path)));
 });
 
 test('verified owner can read but cannot directly create an account', async () => {

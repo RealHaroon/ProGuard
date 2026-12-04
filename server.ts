@@ -1524,11 +1524,18 @@ async function startServer() {
     res.send(generateLocalBridgeScript());
   });
 
-  registerTradingViewRoutes(app, (eventData) => {
-    for (const client of sseClients) {
-      client.write(`data: ${JSON.stringify(eventData)}\n\n`);
-    }
-  });
+  if (DEMO_MODE) {
+    registerTradingViewRoutes(app, (eventData) => {
+      for (const client of sseClients) {
+        client.write(`data: ${JSON.stringify(eventData)}\n\n`);
+      }
+    });
+  } else {
+    // The demo webhook publishes to a shared stream without a tenant identity.
+    app.post(['/api/webhook/tradingview', '/api/webhook/rotate-secret'], (_req, res) => {
+      res.status(503).json({ status: 'rejected', reason: 'Tenant-scoped webhook delivery is unavailable.' });
+    });
+  }
 
   // Unified Multi-Broker Connect Endpoint (All 15 Platforms)
   app.post('/api/brokers/connect', async (req, res) => {

@@ -106,3 +106,10 @@ test('copier reduces size to fit the configured risk buffer', () => {
   assert.equal(result.results[0].decision, 'reduce');
   assert.equal(result.results[0].qty, 1);
 });
+
+test('exit orders only reach selected accounts in the requested instrument family', () => {
+  const exit = order({ isExit: true, side: 'sell', targetAccountIds: ['acct-1'] });
+  assert.equal(evaluate(account({ position: 2 }), exit).results[0].decision, 'allow');
+  assert.equal(evaluate(account({ id: 'excluded', position: 2 }), exit).results[0].decision, 'skip');
+  assert.equal(evaluate(account({ symbol: 'ES', position: 2 }), exit).results[0].decision, 'skip');
+});

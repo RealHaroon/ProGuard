@@ -1,3 +1,4 @@
+import { RecentPaperOrders } from './RecentPaperOrders';
 import React, { useEffect, useMemo, useState } from 'react';
 import { DEMO_MODE } from '../config/runtime';
 import { apiFetch } from '../services/apiClient';
@@ -21,6 +22,7 @@ import {
 import { TODAY_ISO } from '../engine/defaultData';
 
 interface CopierViewProps {
+  ownerUid?: string;
   accounts: TradingAccount[];
   ledger: LedgerEntryRecord[];
   marketPrice: number;
@@ -46,6 +48,7 @@ interface CopierViewProps {
 }
 
 export const CopierView: React.FC<CopierViewProps> = ({
+  ownerUid,
   accounts,
   ledger,
   marketPrice,
@@ -201,7 +204,7 @@ export const CopierView: React.FC<CopierViewProps> = ({
             })
             .map((a) => a.id);
     onExecuteMasterOrder({
-      id: `ord-${Date.now()}`,
+      id: `ord-${crypto.randomUUID()}`,
       symbol: effectiveSymbol,
       side,
       qty: Number(qty),
@@ -586,6 +589,10 @@ export const CopierView: React.FC<CopierViewProps> = ({
               ))}
             </div>
           </div>
+
+          {!DEMO_MODE && ownerUid && (
+            <RecentPaperOrders key={ownerUid} accountNames={new Map(accounts.map((account) => [account.id, account.accountName]))} />
+          )}
 
           {/* Last Gate Results */}
           {lastResults.length > 0 && (

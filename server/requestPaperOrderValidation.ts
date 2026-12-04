@@ -6,6 +6,7 @@ export interface PaperOrderApiInput {
   side: PaperOrderSide;
   quantity: number;
   requestedPrice: number;
+  reduceOnly?: boolean;
 }
 
 export type PaperOrderApiValidation =
@@ -42,6 +43,9 @@ export function validatePaperOrderApiInput(body: unknown): PaperOrderApiValidati
   if (!/^[A-Z0-9./_-]{1,32}$/.test(symbol)) {
     return { ok: false, error: 'symbol has an invalid format.' };
   }
+  if (value.reduceOnly !== undefined && typeof value.reduceOnly !== 'boolean') {
+    return { ok: false, error: 'reduceOnly must be a boolean.' };
+  }
   if (value.side !== 'buy' && value.side !== 'sell') {
     return { ok: false, error: "side must be 'buy' or 'sell'." };
   }
@@ -58,6 +62,7 @@ export function validatePaperOrderApiInput(body: unknown): PaperOrderApiValidati
       symbol,
       side: value.side,
       quantity: Number(value.quantity),
+      ...(value.reduceOnly === true ? { reduceOnly: true } : {}),
       requestedPrice: value.requestedPrice,
     },
   };

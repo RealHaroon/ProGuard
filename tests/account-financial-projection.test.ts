@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { projectAccountFinancials } from '../server/domain/accountFinancialProjection.ts';
+import { paperFillRejection } from '../server/domain/paperRiskPolicy.ts';
 import type { PaperFillRecord } from '../server/domain/paperPosition.ts';
 
 const fill = (overrides: Partial<PaperFillRecord> = {}): PaperFillRecord => ({
@@ -84,4 +85,15 @@ test('locks accounts when a fill breaches the server-side daily loss floor', () 
   }));
   assert.equal(projection.balance, 48_600);
   assert.equal(projection.status, 'emergency');
+});
+
+test('a lowered position limit permits reductions and blocks increases or oversized reversals', () => {
+  const source = account({ maxContracts: 2, position: -5 });
+  const decision = (positionAfter: number) => paperFillRejection(source, fill({ positionBefore: -5, positionAfter }));
+  assert.equal(decision(-4), null);
+  assert.equal(decision(0), null);
+  assert.match(decision(-6) || '', /limit/);
+  assert.match(decision(3) || '', /limit/);
+  assert.match(paperFillRejection({ ...source, archivedAt: 'today' }, fill()) || '', /archived/);
+  assert.match(paperFillRejection(source, fill()) || '', /disagree/);
 });

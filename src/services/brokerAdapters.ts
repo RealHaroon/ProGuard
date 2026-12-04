@@ -1,3 +1,4 @@
+import { localFlatten, localOrders, type BridgeBinding } from './localBridgeExecution.ts';
 import { BrokerKind, CopierMode, OrderRequest } from '../engine/types';
 import { DEMO_MODE } from '../config/runtime';
 import { apiFetch } from './apiClient';
@@ -58,7 +59,7 @@ export interface BrokerExecutionDispatchResult {
     confirmation: 'simulated_fill' | 'broker_acknowledged';
   }>;
   failures?: Array<{ accountId: string; error: string }>;
-  bridgeDispatched?: boolean;
+  pending?: string[];
   error?: string;
 }
 
@@ -98,6 +99,7 @@ export interface BrokerConnector extends BrokerAdapter<
   flattenAll(options?: {
     copierMode?: CopierMode;
     localBridgeUrl?: string;
+    accountId?: string;
   }): Promise<BrokerFlattenResult>;
   runConformance(): Promise<BrokerConformanceReport>;
 }
@@ -131,66 +133,12 @@ export const BROKER_ADAPTER_REGISTRY: readonly BrokerMetadata[] = [
 
 export const ALL_BROKER_KINDS: BrokerKind[] = BROKER_ADAPTER_REGISTRY.map((b) => b.kind);
 
-function getLocalBridgeOrderPath(broker: BrokerKind): string | null {
-  switch (broker) {
-    case 'Rithmic':
-      return '/rithmic/order';
-    case 'MetaTrader5':
-      return '/mt5/order';
-    case 'MetaTrader4':
-      return '/mt4/order';
-    case 'cTrader':
-      return '/ctrader/order';
-    case 'SierraChart':
-      return '/sierra/order';
-    case 'InteractiveBrokers':
-      return '/ibkr/order';
-    case 'CQG':
-      return '/cqg/order';
-    case 'TradingView':
-      return '/tradingview/order';
-    case 'Quantower':
-      return '/quantower/order';
-    case 'MultiCharts':
-      return '/multicharts/order';
-    case 'FIX44':
-      return '/fix44/order';
-    case 'NinjaTrader':
-      return '/order';
-    default:
-      return null;
-  }
-}
-
-function getLocalBridgeFlattenPath(broker: BrokerKind): string | null {
-  switch (broker) {
-    case 'Rithmic':
-      return '/rithmic/liquidate';
-    case 'MetaTrader5':
-      return '/mt5/positions/close-all';
-    case 'MetaTrader4':
-      return '/mt4/positions/close-all';
-    case 'cTrader':
-      return '/ctrader/flatten';
-    case 'SierraChart':
-      return '/sierra/flatten';
-    case 'InteractiveBrokers':
-      return '/ibkr/flatten';
-    case 'CQG':
-      return '/cqg/flatten';
-    case 'TradingView':
-      return '/tradingview/flatten';
-    case 'Quantower':
-      return '/quantower/flatten';
-    case 'MultiCharts':
-      return '/multicharts/flatten';
-    case 'FIX44':
-      return '/fix44/flatten';
-    case 'NinjaTrader':
-      return '/flatten';
-    default:
-      return null;
-  }
+async function loadBridgeBindings(): Promise<BridgeBinding[]> {
+  if (DEMO_MODE) throw new Error('Local execution is disabled in demo mode.');
+  const response = await apiFetch('/api/brokers/sessions', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+  const data = await response.json();
+  if (!response.ok || !Array.isArray(data.accountBindings)) throw new Error('Could not load local broker account bindings.');
+  return data.accountBindings;
 }
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
@@ -226,13 +174,9 @@ abstract class BaseBrokerConnector implements BrokerConnector {
 
   async executeOrder(req: BrokerOrderExecutionRequest): Promise<BrokerExecutionDispatchResult> {
     const t0 = performance.now();
-    if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
-      const route = getLocalBridgeOrderPath(this.broker);
-      if (route) void fetch(`${req.localBridgeUrl.replace(/\/$/, '')}${route}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...req.order, legs: req.legs }),
-      }).catch(() => {});
+    if (req.copierMode === 'local') {
+      const legs = req.legs?.map((leg) => ({ ...leg, broker: leg.broker ?? this.broker }));
+      return localOrders({ ...req, legs }, loadBridgeBindings);
     }
     try {
       if (req.legs && req.legs.length > 0) {
@@ -292,11 +236,11 @@ abstract class BaseBrokerConnector implements BrokerConnector {
     }
   }
 
-  async flattenAll(options?: { copierMode?: CopierMode; localBridgeUrl?: string }): Promise<BrokerFlattenResult> {
+  async flattenAll(options?: { copierMode?: CopierMode; localBridgeUrl?: string; accountId?: string }): Promise<BrokerFlattenResult> {
     const t0 = performance.now();
-    if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
-      const route = getLocalBridgeFlattenPath(this.broker);
-      if (route) void fetch(`${options.localBridgeUrl.replace(/\/$/, '')}${route}`, { method: 'POST' }).catch(() => {});
+    if (options?.copierMode === 'local') {
+      const targets = options.accountId ? [{ accountId: options.accountId, broker: this.broker }] : [];
+      return localFlatten(options.localBridgeUrl, targets, loadBridgeBindings);
     }
     try {
       return await postJson<BrokerFlattenResult>(this.flattenEndpoint, {});
@@ -515,24 +459,7 @@ export const brokerExecutionRouter = {
   async executeCopierOrder(req: BrokerOrderExecutionRequest): Promise<BrokerExecutionDispatchResult> {
     const t0 = performance.now();
     const legs = req.legs ?? [];
-    let bridgeDispatched = false;
-
-    if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
-      const base = req.localBridgeUrl.replace(/\/$/, '');
-      const uniquePaths = new Set<string>();
-      for (const leg of legs) {
-        const route = leg.broker && getLocalBridgeOrderPath(leg.broker);
-        if (route) uniquePaths.add(route);
-      }
-      bridgeDispatched = uniquePaths.size > 0;
-      for (const route of uniquePaths) {
-        void fetch(`${base}${route}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...req.order, legs }),
-        }).catch(() => {});
-      }
-    }
+    if (req.copierMode === 'local') return localOrders(req, loadBridgeBindings);
 
     try {
       const res = await postJson<BrokerExecutionDispatchResult>('/api/brokers/copier/dispatch', {
@@ -542,14 +469,13 @@ export const brokerExecutionRouter = {
         copierMode: req.copierMode,
         legs: legs.map((l) => ({ accountId: l.accountId, qty: l.qty })),
       });
-      return { ...res, bridgeDispatched };
+      return res;
     } catch (err) {
       return {
         ok: false,
         copierMode: req.copierMode,
         totalLatencyUs: Math.round((performance.now() - t0) * 1000),
         dispatches: [],
-        bridgeDispatched,
         error: err instanceof Error ? err.message : 'Copier dispatch failed',
       };
     }
@@ -558,19 +484,11 @@ export const brokerExecutionRouter = {
   async flattenAll(options?: {
     copierMode?: CopierMode;
     localBridgeUrl?: string;
-    brokers?: BrokerKind[];
+    targets?: Pick<BrokerCopierLeg, 'accountId' | 'broker'>[];
   }): Promise<BrokerFlattenResult> {
     const t0 = performance.now();
-    if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
-      const base = options.localBridgeUrl.replace(/\/$/, '');
-      const uniquePaths = new Set<string>();
-      for (const b of options.brokers ?? []) {
-        const route = getLocalBridgeFlattenPath(b);
-        if (route) uniquePaths.add(route);
-      }
-      for (const route of uniquePaths) {
-        void fetch(`${base}${route}`, { method: 'POST' }).catch(() => {});
-      }
+    if (options?.copierMode === 'local') {
+      return localFlatten(options.localBridgeUrl, options.targets ?? [], loadBridgeBindings);
     }
     try {
       return await postJson<BrokerFlattenResult>('/api/brokers/flatten-all', {});

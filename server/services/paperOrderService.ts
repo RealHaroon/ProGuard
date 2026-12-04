@@ -11,6 +11,7 @@ export interface ReceivePaperOrderInput extends PaperRiskRequest {
   ownerUid: string;
   idempotencyKey: string;
   accountId: string;
+  reduceOnly?: boolean;
   symbol: string;
   side: PaperOrderSide;
 }
@@ -39,6 +40,7 @@ export class PaperOrderService {
         symbol: input.symbol,
         side: input.side,
         quantity: input.quantity,
+        ...(input.reduceOnly ? { reduceOnly: true } : {}),
         requestedPrice: input.requestedPrice,
         filledQuantity: 0,
         state: 'RECEIVED',
@@ -62,7 +64,7 @@ export class PaperOrderService {
     input: ReceivePaperOrderInput
   ): Promise<PaperOrder> {
     if (order.accountId !== input.accountId || order.symbol !== input.symbol || order.side !== input.side
-      || order.quantity !== input.quantity || order.requestedPrice !== input.requestedPrice) {
+      || Boolean(order.reduceOnly) !== Boolean(input.reduceOnly) || order.quantity !== input.quantity || order.requestedPrice !== input.requestedPrice) {
       throw new PaperOrderKeyConflict('Idempotency key already belongs to a different order.');
     }
     if (order.state !== 'RECEIVED') return order;
