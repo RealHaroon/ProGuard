@@ -76,9 +76,22 @@ test('an idempotent retry resumes a persisted RECEIVED order after restart', asy
     () => new Date('2026-11-28T12:00:00.000Z'),
     () => `id-${++idCounter}`
   );
+  await assert.rejects(() => restarted.receive(validInput({ quantity: 1 })), /different order/);
+  assert.equal((await repository.findById('owner-1', 'interrupted-order'))?.state, 'RECEIVED');
   const recovered = await restarted.receive(validInput());
   assert.equal(recovered.id, 'interrupted-order');
   assert.equal(recovered.state, 'RISK_APPROVED');
+});
+
+test('rejects invalid risk limits and timestamps', async () => {
+  for (const override of [
+    { maxQuantity: NaN }, { maxQuoteAgeMs: Infinity }, { maxPriceDeviationBps: NaN },
+    { quoteTimestampMs: NaN }, { nowMs: Infinity },
+  ]) {
+    const { orderService } = service();
+    const order = await orderService.receive(validInput(override));
+    assert.equal(order.state, 'REJECTED');
+  }
 });
 
 test('rejects stale quotes before an order can be sent', async () => {

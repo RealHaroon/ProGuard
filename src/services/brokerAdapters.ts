@@ -131,7 +131,7 @@ export const BROKER_ADAPTER_REGISTRY: readonly BrokerMetadata[] = [
 
 export const ALL_BROKER_KINDS: BrokerKind[] = BROKER_ADAPTER_REGISTRY.map((b) => b.kind);
 
-function getLocalBridgeOrderPath(broker: BrokerKind): string {
+function getLocalBridgeOrderPath(broker: BrokerKind): string | null {
   switch (broker) {
     case 'Rithmic':
       return '/rithmic/order';
@@ -155,12 +155,14 @@ function getLocalBridgeOrderPath(broker: BrokerKind): string {
       return '/multicharts/order';
     case 'FIX44':
       return '/fix44/order';
-    default:
+    case 'NinjaTrader':
       return '/order';
+    default:
+      return null;
   }
 }
 
-function getLocalBridgeFlattenPath(broker: BrokerKind): string {
+function getLocalBridgeFlattenPath(broker: BrokerKind): string | null {
   switch (broker) {
     case 'Rithmic':
       return '/rithmic/liquidate';
@@ -184,8 +186,10 @@ function getLocalBridgeFlattenPath(broker: BrokerKind): string {
       return '/multicharts/flatten';
     case 'FIX44':
       return '/fix44/flatten';
-    default:
+    case 'NinjaTrader':
       return '/flatten';
+    default:
+      return null;
   }
 }
 
@@ -224,7 +228,7 @@ abstract class BaseBrokerConnector implements BrokerConnector {
     const t0 = performance.now();
     if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
       const route = getLocalBridgeOrderPath(this.broker);
-      void fetch(`${req.localBridgeUrl.replace(/\/$/, '')}${route}`, {
+      if (route) void fetch(`${req.localBridgeUrl.replace(/\/$/, '')}${route}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...req.order, legs: req.legs }),
@@ -292,7 +296,7 @@ abstract class BaseBrokerConnector implements BrokerConnector {
     const t0 = performance.now();
     if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
       const route = getLocalBridgeFlattenPath(this.broker);
-      void fetch(`${options.localBridgeUrl.replace(/\/$/, '')}${route}`, { method: 'POST' }).catch(() => {});
+      if (route) void fetch(`${options.localBridgeUrl.replace(/\/$/, '')}${route}`, { method: 'POST' }).catch(() => {});
     }
     try {
       return await postJson<BrokerFlattenResult>(this.flattenEndpoint, {});
@@ -515,11 +519,12 @@ export const brokerExecutionRouter = {
 
     if (!DEMO_MODE && req.copierMode === 'local' && req.localBridgeUrl?.startsWith('http')) {
       const base = req.localBridgeUrl.replace(/\/$/, '');
-      const uniquePaths = new Set<string>(['/order']);
+      const uniquePaths = new Set<string>();
       for (const leg of legs) {
-        if (leg.broker) uniquePaths.add(getLocalBridgeOrderPath(leg.broker));
+        const route = leg.broker && getLocalBridgeOrderPath(leg.broker);
+        if (route) uniquePaths.add(route);
       }
-      bridgeDispatched = true;
+      bridgeDispatched = uniquePaths.size > 0;
       for (const route of uniquePaths) {
         void fetch(`${base}${route}`, {
           method: 'POST',
@@ -558,9 +563,10 @@ export const brokerExecutionRouter = {
     const t0 = performance.now();
     if (!DEMO_MODE && options?.copierMode === 'local' && options.localBridgeUrl?.startsWith('http')) {
       const base = options.localBridgeUrl.replace(/\/$/, '');
-      const uniquePaths = new Set<string>(['/flatten']);
+      const uniquePaths = new Set<string>();
       for (const b of options.brokers ?? []) {
-        uniquePaths.add(getLocalBridgeFlattenPath(b));
+        const route = getLocalBridgeFlattenPath(b);
+        if (route) uniquePaths.add(route);
       }
       for (const route of uniquePaths) {
         void fetch(`${base}${route}`, { method: 'POST' }).catch(() => {});

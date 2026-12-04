@@ -18,6 +18,11 @@ export type PaperRiskDecision =
 export function evaluatePaperOrderRisk(request: PaperRiskRequest): PaperRiskDecision {
   if (request.killSwitchLocked) return { approved: false, reason: 'Kill switch is locked.' };
   if (!request.sessionOpen) return { approved: false, reason: 'Trading session is closed.' };
+  if (!Number.isSafeInteger(request.maxQuantity) || request.maxQuantity < 1
+    || !Number.isFinite(request.maxQuoteAgeMs) || request.maxQuoteAgeMs < 0
+    || !Number.isFinite(request.maxPriceDeviationBps) || request.maxPriceDeviationBps < 0) {
+    return { approved: false, reason: 'Invalid paper risk limits.' };
+  }
   if (!Number.isSafeInteger(request.quantity) || request.quantity < 1 || request.quantity > request.maxQuantity) {
     return { approved: false, reason: `Quantity exceeds the configured limit of ${request.maxQuantity}.` };
   }
@@ -30,6 +35,7 @@ export function evaluatePaperOrderRisk(request: PaperRiskRequest): PaperRiskDeci
     return { approved: false, reason: 'A valid positive quote and requested price are required.' };
   }
   const quoteAgeMs = request.nowMs - request.quoteTimestampMs;
+  if (!Number.isFinite(quoteAgeMs)) return { approved: false, reason: 'Invalid quote timestamp or clock.' };
   if (quoteAgeMs < 0 || quoteAgeMs > request.maxQuoteAgeMs) {
     return { approved: false, reason: `Quote is stale (${Math.max(0, quoteAgeMs)}ms old).` };
   }

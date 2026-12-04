@@ -1,4 +1,4 @@
-import { GenerateContentResponse, GoogleGenAI } from '@google/genai';
+import type { GenerateContentResponse, GoogleGenAI } from '@google/genai';
 import { generateContentWithFallback } from './geminiUtils.ts';
 import { formatTime12h } from '../src/engine/timeFormat.ts';
 import type {

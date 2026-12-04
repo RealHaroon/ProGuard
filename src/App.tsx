@@ -452,7 +452,7 @@ function ProGuardApp() {
   const [eodFlattenEnabled, setEodFlattenEnabled] = useState(true);
   const [eodCutoffEt, setEodCutoffEt] = useState('16:55');
   const [alertWebhookUrl, setAlertWebhookUrl] = useState('');
-  const [externalAlertsReady, setExternalAlertsReady] = useState(false);
+  const externalAlertsReady = useRef(false);
   const [economicEvents, setEconomicEvents] = useState<EconomicEvent[]>(ECONOMIC_EVENTS);
   const [calendarSource, setCalendarSource] = useState<'live_feed' | 'fallback_schedule' | 'default'>('default');
   const [disciplineRules, setDisciplineRules] = useState<DisciplineRules>(DEFAULT_DISCIPLINE_RULES);
@@ -512,7 +512,6 @@ function ProGuardApp() {
   const dailyTargetAlertedRef = useRef(false);
   const esPriceRef = useRef(esPrice);
   const eodTriggeredDateRef = useRef('');
-  const alertWebhookUrlRef = useRef(alertWebhookUrl);
   const streamingRef = useRef(streaming);
   const ruleVerifyInFlightRef = useRef(false);
   const [lastHourlyRuleVerifyAt, setLastHourlyRuleVerifyAt] = useState<string | null>(null);
@@ -572,10 +571,6 @@ function ProGuardApp() {
   useEffect(() => {
     sessionStartMsRef.current = sessionStartMs;
   }, [sessionStartMs]);
-
-  useEffect(() => {
-    alertWebhookUrlRef.current = alertWebhookUrl;
-  }, [alertWebhookUrl]);
 
   useEffect(() => {
     streamingRef.current = streaming;
@@ -930,7 +925,7 @@ function ProGuardApp() {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.ok) {
-          if (Array.isArray(d.templates) && d.templates.length > 0) setRiskTemplates(d.templates);
+          if (Array.isArray(d.templates)) setRiskTemplates(d.templates);
           if (d.bindings && typeof d.bindings === 'object') setTemplateBindings(d.bindings);
           if (typeof d.sessionLockStarted === 'boolean') setSessionLockStarted(d.sessionLockStarted);
           if (typeof d.sessionStartMs === 'number') setSessionStartMs(d.sessionStartMs);
@@ -941,7 +936,7 @@ function ProGuardApp() {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && (d.webhookConfigured || d.telegramConfigured || d.smsConfigured)) {
-          setExternalAlertsReady(true);
+          externalAlertsReady.current = true;
         }
       })
       .catch(() => {});
@@ -1413,7 +1408,7 @@ function ProGuardApp() {
             newAlerts[0].message
           );
         }
-        if (alertWebhookUrlRef.current || externalAlertsReady) {
+        if (externalAlertsReady.current) {
           void apiFetch('/api/v2/alerts/dispatch', {
             method: 'POST',
             headers: {
@@ -3161,7 +3156,6 @@ function ProGuardApp() {
                 onToggleEodFlatten={handleToggleEodFlatten}
                 onChangeEodCutoffEt={handleChangeEodCutoffEt}
                 onSaveAlertWebhook={async (url, extra) => {
-                  setAlertWebhookUrl(url);
                   try {
                     const resp = await apiFetch('/api/v2/alerts/config', {
                       method: 'POST',
@@ -3173,7 +3167,11 @@ function ProGuardApp() {
                         smsPhoneNumber: extra?.smsPhoneNumber,
                       }),
                     });
-                    if (resp.ok) setExternalAlertsReady(true);
+                    if (resp.ok) {
+                      const config = await resp.json();
+                      externalAlertsReady.current = Boolean(config.webhookConfigured || config.telegramConfigured || config.smsConfigured);
+                      setAlertWebhookUrl(url);
+                    }
                     return resp.ok;
                   } catch {
                     return false;

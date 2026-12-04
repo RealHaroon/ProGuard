@@ -10,7 +10,7 @@ interface Snapshot {
 interface BillingFirestoreLike {
   doc(path: string): { get(): Promise<Snapshot> };
   collection?(path: string): {
-    count(): { get(): Promise<{ data(): { count: number } }> };
+    select(field: string): { get(): Promise<{ docs: Snapshot[] }> };
   };
   runTransaction<T>(handler: (transaction: {
     get(reference: unknown): Promise<Snapshot>;
@@ -182,9 +182,7 @@ export class FirebaseBillingRepository {
 
   async countAccounts(ownerUid: string): Promise<number> {
     if (!this.firestore.collection) throw new Error('Firestore account aggregation is unavailable.');
-    const snapshot = await this.firestore.collection(`users/${safeUid(ownerUid)}/accounts`).count().get();
-    const count = snapshot.data().count;
-    if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid Firestore account count.');
-    return count;
+    const snapshot = await this.firestore.collection(`users/${safeUid(ownerUid)}/accounts`).select('archivedAt').get();
+    return snapshot.docs.filter((account) => !account.data()?.archivedAt).length;
   }
 }

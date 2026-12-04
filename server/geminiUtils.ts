@@ -1,4 +1,4 @@
-import { GenerateContentParameters, GenerateContentResponse, GoogleGenAI } from '@google/genai';
+import type { GenerateContentParameters, GenerateContentResponse, GoogleGenAI } from '@google/genai';
 
 export interface ParsedGeminiError {
   status: number;

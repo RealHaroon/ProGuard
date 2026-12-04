@@ -13,11 +13,9 @@ class FakeFirestore {
 
   collection(path: string) {
     return {
-      count: () => ({
+      select: () => ({
         get: async () => ({
-          data: () => ({
-            count: [...this.documents.keys()].filter((key) => key.startsWith(`${path}/`)).length,
-          }),
+          docs: [...this.documents.keys()].filter((key) => key.startsWith(`${path}/`)).map(key => this.snapshot(key)),
         }),
       }),
     };
@@ -113,6 +111,7 @@ test('account aggregation is scoped to the billing owner', async () => {
   firestore.documents.set('users/owner-1/accounts/b', {});
   firestore.documents.set('users/owner-2/accounts/c', {});
   const repository = new FirebaseBillingRepository(firestore);
+  firestore.documents.set('users/owner-1/accounts/archived', { archivedAt: new Date() });
   assert.equal(await repository.countAccounts('owner-1'), 2);
   assert.equal(await repository.countAccounts('owner-2'), 1);
 });

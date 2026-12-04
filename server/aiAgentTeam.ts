@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { generateContentWithFallback } from './geminiUtils.ts';
-import {
+import type {
   PersistedAgentDeliverable,
   PersistedExecutiveMeeting,
   PersistedMeetingTurn,

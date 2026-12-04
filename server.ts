@@ -1,22 +1,22 @@
+import 'dotenv/config';
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import { RithmicBrokerAdapter } from './server/rithmicAdapter.ts';
 import {
   createBrokerAdapter,
-  ExtendedBrokerKind,
-  ProtocolAdapter,
+  type ExtendedBrokerKind,
+  type ProtocolAdapter,
 } from './server/brokerAdapters.ts';
 import {
   loadDurableState,
-  PersistedCloudEnforcerEvent,
-  PersistedCommunityPost,
-  PersistedExecutiveMeeting,
-  PersistedMentorMember,
-  PersistedSupportTicket,
+  type PersistedCloudEnforcerEvent,
+  type PersistedCommunityPost,
+  type PersistedExecutiveMeeting,
+  type PersistedMentorMember,
+  type PersistedSupportTicket,
   type PersistedWatchdogEvent,
   saveDurableState,
 } from './server/persistentStore.ts';
@@ -27,7 +27,7 @@ import {
   executeExecutiveMeetingTurnWithGemini,
   executeSingleAgentWithGemini,
   getAgentDefinition,
-  RuntimeContextSnapshot,
+  type RuntimeContextSnapshot,
 } from './server/aiAgentTeam.ts';
 import { callGeminiWithRetry, extractGeminiErrorInfo, generateContentWithFallback } from './server/geminiUtils.ts';
 import { formatDateTime12h, formatTime12h } from './src/engine/timeFormat.ts';
@@ -97,8 +97,6 @@ import {
   requiresTenantRuntime,
   TenantRuntimeRegistry,
 } from './server/tenantRuntimeRegistry.ts';
-
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -612,6 +610,7 @@ async function sendQueuedAlertChannel(
     ).webhookUrl;
     response = await fetch(String(webhookUrl), {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         content: text,
@@ -1438,14 +1437,14 @@ async function startServer() {
     res.json({
       ...watchdogState,
       ageMs: Date.now() - watchdogState.lastHeartbeatMs,
-      events: watchdogEvents,
+      events: tenantRuntimes.current().watchdogEvents,
       latency: getLatencyReport(),
     });
   });
 
   app.post('/api/watchdog/test-flatten', async (_req, res) => {
     const out = await executeServerWatchdogFlatten('Manual server watchdog fail-safe self-test executed.');
-    res.json({ ok: true, ...out, events: watchdogEvents });
+    res.json({ ok: true, ...out, events: tenantRuntimes.current().watchdogEvents });
   });
 
   // Live Economic Calendar Feed (#23)
@@ -2195,6 +2194,7 @@ async function startServer() {
         ).webhookUrl;
         void fetch(String(validatedWebhook), {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             content: `[ProGuard Support ${ticket.priority}] ${ticket.id} (${ticket.category}): ${ticket.subject} — ${ticket.message}`,
@@ -2415,7 +2415,7 @@ async function startServer() {
   app.get('/api/v2/risk-templates', (_req, res) => {
     res.json({
       ok: true,
-      templates: riskTemplates,
+      templates: riskSession.templates,
       bindings: accountTemplateBindings,
       sessionLockStarted: riskSession.sessionLockStarted,
       sessionStartMs: riskSession.sessionStartMs,
@@ -2514,7 +2514,7 @@ async function startServer() {
       reason: `Saved "${sanitized.name}" (Daily $${sanitized.dailyLossLimitUsd} · Session $${sanitized.sessionLossLimitUsd} · Max ${sanitized.maxContractsPerPosition}c · ${sanitized.symbolPolicy}).`,
       source: 'cloud_enforcer',
     });
-    res.json({ ok: true, template: sanitized, templates: riskTemplates });
+    res.json({ ok: true, template: sanitized, templates: riskSession.templates });
   }));
 
   app.delete('/api/v2/risk-templates/:id', asyncRoute(async (req, res) => {
@@ -3244,7 +3244,7 @@ async function startServer() {
       watchdog: {
         ...watchdogState,
         ageMs: Date.now() - watchdogState.lastHeartbeatMs,
-        events: watchdogEvents,
+        events: tenantRuntimes.current().watchdogEvents,
       },
       latency: getLatencyReport(),
     });

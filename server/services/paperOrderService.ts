@@ -15,6 +15,8 @@ export interface ReceivePaperOrderInput extends PaperRiskRequest {
   side: PaperOrderSide;
 }
 
+export class PaperOrderKeyConflict extends Error {}
+
 export class PaperOrderService {
   constructor(
     private readonly repository: OrderRepository,
@@ -59,6 +61,10 @@ export class PaperOrderService {
     order: PaperOrder,
     input: ReceivePaperOrderInput
   ): Promise<PaperOrder> {
+    if (order.accountId !== input.accountId || order.symbol !== input.symbol || order.side !== input.side
+      || order.quantity !== input.quantity || order.requestedPrice !== input.requestedPrice) {
+      throw new PaperOrderKeyConflict('Idempotency key already belongs to a different order.');
+    }
     if (order.state !== 'RECEIVED') return order;
     const decision = evaluatePaperOrderRisk(input);
     try {

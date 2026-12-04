@@ -69,7 +69,7 @@ test('persists owner-scoped runtime snapshots with optimistic versions', async (
   assert.equal(first.version, 1);
   assert.equal((await repository.load('owner-1'))?.brokerRecovery.accountSpec, 'SIM-1');
   assert.equal((await repository.load('owner-1'))?.brokerRecovery.encryptedToken?.ciphertext, 'cc');
-  assert.equal((await repository.load('owner-1'))?.riskPolicy?.templates[0]?.id, 'tpl-owner-1');
+  assert.deepEqual((await repository.load('owner-1'))?.riskPolicy?.templates[0], { id: 'tpl-owner-1', name: 'Owner 1 limits' });
   assert.deepEqual((await repository.load('owner-1'))?.riskPolicy?.bindings['account-1'], {
     accountId: 'account-1', templateId: 'tpl-owner-1', appliedAt: '2026-12-02T00:00:00.000Z',
   });

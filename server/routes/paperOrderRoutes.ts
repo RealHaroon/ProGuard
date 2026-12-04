@@ -7,7 +7,7 @@ import { FirebaseBillingRepository } from '../repositories/firebaseBillingReposi
 import { FirebaseOrderRepository } from '../repositories/firebaseOrderRepository.ts';
 import { FirebaseOrderOutboxRepository } from '../repositories/firebaseOrderOutboxRepository.ts';
 import { sameInstrumentFamily, validatePaperOrderApiInput } from '../requestPaperOrderValidation.ts';
-import { PaperOrderService } from '../services/paperOrderService.ts';
+import { PaperOrderKeyConflict, PaperOrderService } from '../services/paperOrderService.ts';
 import { PaperOrderReconciliationWorker } from '../services/paperOrderReconciliationWorker.ts';
 import { UserEventBus } from '../services/userEventBus.ts';
 
@@ -29,7 +29,13 @@ function asyncRoute(
   handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
 ) {
   return (req: Request, res: Response, next: NextFunction) => {
-    void handler(req, res, next).catch(next);
+    void handler(req, res, next).catch((error) => {
+      if (error instanceof PaperOrderKeyConflict) {
+        res.status(409).json({ ok: false, error: error.message });
+      } else {
+        next(error);
+      }
+    });
   };
 }
 
@@ -102,16 +108,14 @@ export function registerPaperOrderRoutes(app: Express, dependencies: PaperOrderR
       `users/${ownerUid}/accounts/${validated.value.accountId}`
     ).get();
     const account = accountSnapshot.exists ? accountSnapshot.data() : null;
-    if (!account || account.ownerId !== ownerUid) {
+    if (!account || account.ownerId !== ownerUid || account.archivedAt) {
       return res.status(404).json({ ok: false, error: 'Trading account not found.' });
     }
     if (typeof account.symbol !== 'string' || !sameInstrumentFamily(account.symbol, validated.value.symbol)) {
       return res.status(422).json({ ok: false, error: 'Order symbol does not match the trading account instrument.' });
     }
-    const maxQuantity = Number.isSafeInteger(account.maxContracts)
-      ? Math.max(1, Math.min(100, Number(account.maxContracts)))
-      : 1;
-    const killSwitchLocked = ['closed', 'quarantined', 'emergency'].includes(String(account.status));
+    const maxQuantity = Math.min(100, typeof account.maxContracts === 'number' ? account.maxContracts : NaN);
+    const killSwitchLocked = !['protected', 'warning'].includes(String(account.status));
     const nowMs = Date.now();
     let order = await service.receive({
       ownerUid,
