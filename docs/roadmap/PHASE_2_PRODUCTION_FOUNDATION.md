@@ -158,6 +158,16 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Deny browser access to delivery jobs and add the required collection-group indexes.
 - [x] Test duplicate enqueueing, lease exclusion, partial success, retry recovery, dead-lettering, and due-job discovery.
 
+### Milestone 15: Alert Worker Crash Recovery
+
+- [x] Count expired worker attempts toward the five-attempt delivery limit.
+- [x] Recover a fully confirmed final attempt as completed and retain partially confirmed jobs for investigation.
+
+### Milestone 16: Independent Alert Channel Delivery
+
+- [x] Continue delivery to other configured channels after a provider failure.
+- [x] Persist rejected channels and retry only outstanding transient failures.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

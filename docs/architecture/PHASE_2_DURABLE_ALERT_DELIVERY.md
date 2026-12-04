@@ -14,6 +14,10 @@ The message stores the encrypted configuration version used when it was queued. 
 
 ## Retry and Recovery
 
+A provider-specific rejection is recorded in `rejectedChannels`. The worker continues with the remaining channels and retries transient failures within the job's attempt budget. Once those channels finish, a job with any permanent rejection ends in `DEAD`. Inspect `deliveredChannels` before replaying it. A configuration-version mismatch stops the entire job.
+
+Each lease claim consumes an attempt, including when a worker crashes. After the fifth lease expires, the scheduler marks a job completed if every channel has a recorded confirmation. Otherwise it marks the job dead and preserves the confirmations for incident review. An unconfirmed provider call can still have reached its recipient.
+
 Network failures, timeouts, HTTP 408, HTTP 429, and provider 5xx responses retry with bounded exponential backoff. Other provider 4xx responses, missing credentials, removed destinations, and configuration changes dead-letter immediately. Transient failures dead-letter after five attempts.
 
 The deployment scheduler calls `POST /api/internal/jobs/alerts?limit=10` every minute with `PROGUARD_INTERNAL_TOKEN`. It discovers pending jobs and expired leases across tenants, processing up to ten independent messages concurrently while preserving sequential channel checkpoints within each message. Firestore rules deny all browser access to the queue.

@@ -1,4 +1,4 @@
-import type { AlertDeliveryChannel, AlertDeliveryMessage } from '../domain/alertOutbox.ts';
+import { MAX_ALERT_ATTEMPTS, recoverExhaustedAlert, type AlertDeliveryChannel, type AlertDeliveryMessage } from '../domain/alertOutbox.ts';
 import { idempotencyDocumentId, type AdminFirestoreLike } from './firebaseOrderRepository.ts';
 import {
   AlertIdempotencyConflictError,
@@ -94,6 +94,11 @@ export class FirebaseAlertOutboxRepository implements AlertOutboxRepository {
       if (Date.parse(message.availableAt) > now.getTime()) return null;
       if (message.status === 'PROCESSING' && message.leaseUntil
         && Date.parse(message.leaseUntil) > now.getTime()) return null;
+      const recovered = recoverExhaustedAlert(message, now);
+      if (recovered) {
+        transaction.set(reference, recovered);
+        return null;
+      }
       const claimed: AlertDeliveryMessage = {
         ...message,
         status: 'PROCESSING',
@@ -106,7 +111,7 @@ export class FirebaseAlertOutboxRepository implements AlertOutboxRepository {
     });
   }
 
-  async recordDelivered(message: AlertDeliveryMessage, channel: AlertDeliveryChannel, now: Date) {
+  async recordChannelResult(message: AlertDeliveryMessage, channel: AlertDeliveryChannel, now: Date, result: 'delivered' | 'rejected' = 'delivered') {
     const reference = this.firestore.doc(this.path(message.ownerUid, message.id));
     return this.firestore.runTransaction(async (transaction) => {
       const current = readMessage(await transaction.get(reference), message.ownerUid, message.id);
@@ -116,7 +121,9 @@ export class FirebaseAlertOutboxRepository implements AlertOutboxRepository {
       if (!current.channels.includes(channel)) throw new Error('Alert delivery channel is not part of this message.');
       const updated: AlertDeliveryMessage = {
         ...current,
-        deliveredChannels: [...new Set([...current.deliveredChannels, channel])],
+        ...(result === 'rejected'
+          ? { rejectedChannels: [...new Set([...(current.rejectedChannels || []), channel])] }
+          : { deliveredChannels: [...new Set([...current.deliveredChannels, channel])] }),
         updatedAt: now.toISOString(),
       };
       transaction.set(reference, updated);
@@ -148,7 +155,7 @@ export class FirebaseAlertOutboxRepository implements AlertOutboxRepository {
     await this.firestore.runTransaction(async (transaction) => {
       const current = readMessage(await transaction.get(reference), message.ownerUid, message.id);
       if (!current || current.status !== 'PROCESSING' || current.attempts !== message.attempts) return;
-      const dead = !retryable || current.attempts >= 5;
+      const dead = !retryable || current.attempts >= MAX_ALERT_ATTEMPTS;
       transaction.set(reference, {
         ...current,
         status: dead ? 'DEAD' : 'PENDING',

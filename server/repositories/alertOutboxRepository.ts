@@ -1,4 +1,4 @@
-import type { AlertDeliveryChannel, AlertDeliveryMessage } from '../domain/alertOutbox.ts';
+import { MAX_ALERT_ATTEMPTS, recoverExhaustedAlert, type AlertDeliveryChannel, type AlertDeliveryMessage } from '../domain/alertOutbox.ts';
 
 export class AlertIdempotencyConflictError extends Error {}
 
@@ -6,10 +6,11 @@ export interface AlertOutboxRepository {
   enqueue(message: AlertDeliveryMessage): Promise<AlertDeliveryMessage>;
   find(ownerUid: string, messageId: string): Promise<AlertDeliveryMessage | null>;
   claim(ownerUid: string, messageId: string, now: Date, leaseMs: number): Promise<AlertDeliveryMessage | null>;
-  recordDelivered(
+  recordChannelResult(
     message: AlertDeliveryMessage,
     channel: AlertDeliveryChannel,
-    now: Date
+    now: Date,
+    result?: 'delivered' | 'rejected'
   ): Promise<AlertDeliveryMessage>;
   complete(message: AlertDeliveryMessage, now: Date): Promise<void>;
   fail(message: AlertDeliveryMessage, error: string, now: Date, retryable?: boolean): Promise<void>;
@@ -45,6 +46,11 @@ export class InMemoryAlertOutboxRepository implements AlertOutboxRepository {
     if (Date.parse(message.availableAt) > now.getTime()) return null;
     if (message.status === 'PROCESSING' && message.leaseUntil
       && Date.parse(message.leaseUntil) > now.getTime()) return null;
+    const recovered = recoverExhaustedAlert(message, now);
+    if (recovered) {
+      this.messages.set(key, recovered);
+      return null;
+    }
     const claimed: AlertDeliveryMessage = {
       ...message,
       status: 'PROCESSING',
@@ -56,7 +62,7 @@ export class InMemoryAlertOutboxRepository implements AlertOutboxRepository {
     return structuredClone(claimed);
   }
 
-  async recordDelivered(message: AlertDeliveryMessage, channel: AlertDeliveryChannel, now: Date) {
+  async recordChannelResult(message: AlertDeliveryMessage, channel: AlertDeliveryChannel, now: Date, result: 'delivered' | 'rejected' = 'delivered') {
     const key = this.key(message.ownerUid, message.id);
     const current = this.messages.get(key);
     if (!current || current.status !== 'PROCESSING' || current.attempts !== message.attempts) {
@@ -65,7 +71,9 @@ export class InMemoryAlertOutboxRepository implements AlertOutboxRepository {
     if (!current.channels.includes(channel)) throw new Error('Alert delivery channel is not part of this message.');
     const updated = {
       ...current,
-      deliveredChannels: [...new Set([...current.deliveredChannels, channel])],
+      ...(result === 'rejected'
+          ? { rejectedChannels: [...new Set([...(current.rejectedChannels || []), channel])] }
+          : { deliveredChannels: [...new Set([...current.deliveredChannels, channel])] }),
       updatedAt: now.toISOString(),
     };
     this.messages.set(key, updated);
@@ -93,7 +101,7 @@ export class InMemoryAlertOutboxRepository implements AlertOutboxRepository {
     const key = this.key(message.ownerUid, message.id);
     const current = this.messages.get(key);
     if (!current || current.status !== 'PROCESSING' || current.attempts !== message.attempts) return;
-    const dead = !retryable || current.attempts >= 5;
+    const dead = !retryable || current.attempts >= MAX_ALERT_ATTEMPTS;
     this.messages.set(key, {
       ...current,
       status: dead ? 'DEAD' : 'PENDING',

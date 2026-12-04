@@ -12,6 +12,7 @@ export interface AlertDeliveryMessage {
   request: AlertDispatchRequest;
   channels: AlertDeliveryChannel[];
   deliveredChannels: AlertDeliveryChannel[];
+  rejectedChannels?: AlertDeliveryChannel[];
   configurationVersion: number;
   status: AlertDeliveryStatus;
   attempts: number;
@@ -20,6 +21,21 @@ export interface AlertDeliveryMessage {
   lastError: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export const MAX_ALERT_ATTEMPTS = 5;
+
+// Called after checking that the job is due and any prior lease has expired.
+export function recoverExhaustedAlert(message: AlertDeliveryMessage, now: Date): AlertDeliveryMessage | null {
+  if (message.attempts < MAX_ALERT_ATTEMPTS) return null;
+  const finished = message.channels.every((channel) => message.deliveredChannels.includes(channel));
+  return {
+    ...message,
+    status: finished ? 'COMPLETED' : 'DEAD',
+    leaseUntil: null,
+    lastError: finished ? null : 'Attempt limit reached before all channel confirmations were recorded.',
+    updatedAt: now.toISOString(),
+  };
 }
 
 function sha256(value: string): string {

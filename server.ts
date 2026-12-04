@@ -83,7 +83,7 @@ import {
 } from './server/domain/alertOutbox.ts';
 import { FirebaseAlertOutboxRepository } from './server/repositories/firebaseAlertOutboxRepository.ts';
 import { AlertIdempotencyConflictError } from './server/repositories/alertOutboxRepository.ts';
-import { AlertDeliveryWorker, NonRetryableAlertDeliveryError } from './server/services/alertDeliveryWorker.ts';
+import { AlertDeliveryWorker, NonRetryableAlertDeliveryError, RejectedAlertChannelError } from './server/services/alertDeliveryWorker.ts';
 import { AlertDeliveryJob } from './server/services/alertDeliveryJob.ts';
 import {
   FirebaseTenantRuntimeRepository,
@@ -590,7 +590,7 @@ function providerResponseError(channel: AlertDeliveryChannel, status: number): E
   const description = `${channel} provider returned HTTP ${status}.`;
   return status === 408 || status === 429 || status >= 500
     ? new Error(description)
-    : new NonRetryableAlertDeliveryError(description);
+    : new RejectedAlertChannelError(description);
 }
 
 async function sendQueuedAlertChannel(
@@ -605,7 +605,7 @@ async function sendQueuedAlertChannel(
   const text = alertText(message);
   let response: Response;
   if (channel === 'webhook') {
-    if (!channels.webhookUrl) throw new NonRetryableAlertDeliveryError('Webhook is no longer configured.');
+    if (!channels.webhookUrl) throw new RejectedAlertChannelError('Webhook is no longer configured.');
     const webhookUrl = validateAlertConfigPatch(
       { webhookUrl: channels.webhookUrl },
       process.env.PROGUARD_ALERT_WEBHOOK_HOSTS
@@ -623,7 +623,7 @@ async function sendQueuedAlertChannel(
     });
   } else if (channel === 'telegram') {
     if (!channels.telegramBotToken || !channels.telegramChatId) {
-      throw new NonRetryableAlertDeliveryError('Telegram is no longer configured.');
+      throw new RejectedAlertChannelError('Telegram is no longer configured.');
     }
     response = await fetch(`https://api.telegram.org/bot${channels.telegramBotToken}/sendMessage`, {
       method: 'POST',
@@ -636,7 +636,7 @@ async function sendQueuedAlertChannel(
     const twTok = process.env.TWILIO_AUTH_TOKEN;
     const twFrom = process.env.TWILIO_FROM_NUMBER;
     if (!twSid || !twTok || !twFrom || !channels.smsPhoneNumber) {
-      throw new NonRetryableAlertDeliveryError('Twilio delivery is not fully configured.');
+      throw new RejectedAlertChannelError('Twilio delivery is not fully configured.');
     }
     const authorization = 'Basic ' + Buffer.from(`${twSid}:${twTok}`).toString('base64');
     if (channel === 'twilioSms') {
@@ -653,7 +653,7 @@ async function sendQueuedAlertChannel(
       });
     } else {
       if (!channels.enableTwilioVoice) {
-        throw new NonRetryableAlertDeliveryError('Twilio voice escalation is disabled.');
+        throw new RejectedAlertChannelError('Twilio voice escalation is disabled.');
       }
       const spokenText = text.slice(0, 280).replace(/[<>&"']/g, (character) => ({
         '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;',
@@ -3029,7 +3029,7 @@ async function startServer() {
     if (deliveryChannels.length === 0) {
       return res.status(409).json({ ok: false, error: 'No delivery channel is configured for this alert.' });
     }
-    if (deliveryChannels.some((channel) => channel === 'twilioSms' || channel === 'twilioVoice')
+    if (deliveryChannels.every((channel) => channel === 'twilioSms' || channel === 'twilioVoice')
       && !(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER)) {
       return res.status(503).json({ ok: false, error: 'Twilio provider credentials are not configured.' });
     }
@@ -3069,6 +3069,7 @@ async function startServer() {
         attempts: queued.attempts,
         channels: queued.channels,
         deliveredChannels: queued.deliveredChannels,
+        rejectedChannels: queued.rejectedChannels ?? [],
         createdAt: queued.createdAt,
       },
     });
@@ -3089,6 +3090,7 @@ async function startServer() {
         attempts: delivery.attempts,
         channels: delivery.channels,
         deliveredChannels: delivery.deliveredChannels,
+        rejectedChannels: delivery.rejectedChannels ?? [],
         lastError: delivery.lastError,
         createdAt: delivery.createdAt,
         updatedAt: delivery.updatedAt,
