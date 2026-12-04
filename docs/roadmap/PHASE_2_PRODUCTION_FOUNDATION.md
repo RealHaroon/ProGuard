@@ -168,6 +168,10 @@ Build a multi-user, production-grade paper-trading service. The server becomes a
 - [x] Continue delivery to other configured channels after a provider failure.
 - [x] Persist rejected channels and retry only outstanding transient failures.
 
+### Milestone 17: Firestore Alert Recovery Integration Test
+
+Run `npm run test:rules` to exercise concurrent enqueue and claim transactions, cross-user access denial, and recovery from a persisted webhook confirmation. The test advances the lease clock and records simulated provider calls. CI runs this scenario alongside the Firestore rules suite.
+
 ## Trading Domain
 
 - [x] Implement the durable order states `RECEIVED`, `RISK_APPROVED`, `SENT`, `ACKNOWLEDGED`, `PARTIALLY_FILLED`, `FILLED`, `REJECTED`, and `CANCELED`.

@@ -1,4 +1,11 @@
 import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { deleteApp, initializeApp } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
+import { createAlertDeliveryMessage } from './server/domain/alertOutbox.ts';
+import { FirebaseAlertOutboxRepository } from './server/repositories/firebaseAlertOutboxRepository.ts';
+import { AlertDeliveryWorker } from './server/services/alertDeliveryWorker.ts';
 import { after, before, test } from 'node:test';
 import {
   assertFails,
@@ -85,6 +92,58 @@ before(async () => {
 });
 
 after(async () => environment.cleanup());
+
+test('a fresh alert worker recovers only the unconfirmed channel after lease expiry', async (t) => {
+  assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'Run with npm run test:rules');
+  const owner = `alert-${randomUUID()}`;
+  function connect() {
+    const app = initializeApp({ projectId: PROJECT_ID }, randomUUID());
+    t.after(() => deleteApp(app));
+    return getFirestore(app);
+  }
+  const db = connect();
+  const first = new FirebaseAlertOutboxRepository(db);
+  const second = new FirebaseAlertOutboxRepository(connect());
+  const start = new Date('2026-12-04T12:00:00Z');
+  const leaseMs = 30_000;
+  const job = createAlertDeliveryMessage({
+    ownerUid: owner, idempotencyKey: 'alert-recovery-test', configurationVersion: 1,
+    request: { severity: 'warning', accountName: 'Paper', message: 'Recovery drill', escalationStage: null },
+    channels: ['webhook', 'telegram'], timestamp: start.toISOString(),
+  });
+  await Promise.all([first.enqueue(job), second.enqueue(job)]);
+  const stored = await db.collection(`users/${owner}/alertOutbox`).get();
+  assert.equal(stored.size, 1);
+  const foreignRef = doc(auth(OTHER), stored.docs[0].ref.path);
+  await assertFails(getDoc(foreignRef));
+  await assertFails(updateDoc(foreignRef, { status: 'PROCESSING', attempts: 1 }));
+  assert.equal(await second.find(OTHER, job.id), null);
+  assert.equal(await second.claim(OTHER, job.id, start, leaseMs), null);
+
+  const claims = await Promise.all([first, second].map(repo => repo.claim(owner, job.id, start, leaseMs)));
+  assert.equal(claims.filter(Boolean).length, 1);
+  const winner = claims[0] ?? claims[1];
+  assert.ok(winner);
+  assert.equal(winner.attempts, 1);
+  // Leave the job exactly where a crash after the webhook checkpoint would leave it.
+  await first.recordChannelResult(winner, 'webhook', start);
+  const recovered = new FirebaseAlertOutboxRepository(connect());
+  let now = new Date(start.getTime() + leaseMs - 1);
+  const sends: string[] = [];
+  const worker = new AlertDeliveryWorker(recovered, {
+    async send(_job, channel) { sends.push(channel); },
+  }, () => now);
+  assert.equal(await worker.process(owner, job.id), null);
+  now = new Date(start.getTime() + leaseMs);
+  assert.ok((await recovered.listDue(now, 100)).some(item => item.ownerUid === owner && item.messageId === job.id));
+  await worker.process(owner, job.id);
+  const final = await first.find(owner, job.id);
+  assert.equal(final?.status, 'COMPLETED');
+  assert.equal(final?.attempts, 2);
+  assert.deepEqual(final?.deliveredChannels, ['webhook', 'telegram']);
+  assert.equal(await worker.process(owner, job.id), null);
+  assert.deepEqual(sends, ['telegram']);
+});
 
 test('verified owner can read but cannot directly create an account', async () => {
   const db = auth(OWNER);

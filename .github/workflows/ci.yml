@@ -29,5 +29,5 @@ jobs:
         run: npm run lint
       - name: Production build
         run: npm run build
-      - name: Firestore rules
+      - name: Firestore rules and alert recovery
         run: npm run test:rules
